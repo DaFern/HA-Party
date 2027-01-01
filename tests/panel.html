@@ -1,0 +1,114 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HA Party panel smoke test</title>
+<style>
+  body { --primary-color: #146a80; --primary-background-color: #eaeef0;
+    --primary-text-color: #182329; --secondary-text-color: #495764; }
+  ha-party-panel { height: 700px; width: 320px; }
+</style>
+<p id="result">Running…</p>
+<ha-party-panel></ha-party-panel>
+<script src="../custom_components/ha_party/panel.js"></script>
+<script>
+async function run(width) {
+  const panel = document.createElement("ha-party-panel");
+  document.querySelector("ha-party-panel").replaceWith(panel);
+  panel.style.width = `${width}px`;
+  const get = selector => panel.shadowRoot.querySelector(selector);
+  const check = (value, message) => { if (!value) throw Error(`${width}px: ${message}`); };
+  const fits = () => {
+    const shell = get(".shell");
+    check(shell.scrollWidth <= shell.clientWidth, "horizontal scrolling");
+  };
+  const click = async (action, more = "") => {
+    const control = get(`button[data-action="${action}"]${more}`);
+    check(control && !control.disabled, `missing ${action}`);
+    control.click();
+    await Promise.resolve();
+    check(!get("#error").textContent, get("#error").textContent);
+    fits();
+  };
+  let push, last;
+  const state = { plans: {}, revision: 0, live: null, now: 1000 };
+  const name = 'Garden <b>party</b> & "friends"';
+  window.confirm = () => true;
+  panel.hass = {
+    config: { time_zone: "Europe/London" },
+    connection: {
+      async subscribeMessage(callback, msg) {
+        check(msg.type === "ha_party/subscribe", "subscription");
+        push = () => callback(structuredClone(state));
+        push();
+        return async () => {};
+      },
+    },
+    async callWS({type, command}) {
+      check(type === "ha_party/command" && command.revision === state.revision, "command revision");
+      last = command;
+      if (command.op === "save") {
+        const { name, activities, moments } = command;
+        state.plans.sample = { name, activities, moments };
+      } else if (command.op === "start") {
+        state.live = {
+          plan: command.id, pace: command.pace, current: null,
+          status: state.plans.sample.activities.map(a => a.priority),
+          moments: state.plans.sample.moments.map(m => ({...m, status: "pending"})),
+        };
+      } else if (command.op === "play") {
+        state.live.current = {
+          index: command.index, name: state.plans.sample.activities[command.index].name,
+          due: state.now + 600, warned: false, over: false,
+        };
+        state.live.status[command.index] = "playing";
+      } else if (command.op === "finish") {
+        state.live.status[state.live.current.index] = "done";
+        state.live.current = null;
+      } else if (command.op === "end") {
+        state.live = null;
+      } else throw Error(`Unexpected operation ${command.op}`);
+      state.revision++;
+      push();
+      return structuredClone(state);
+    },
+  };
+  await click("new", '[data-template="Birthday"]');
+  const field = get("input[name=name]");
+  field.value = name;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  await click("add", '[data-section="activities"]');
+  check(panel.shadowRoot.activeElement.name === "name", "focus on new activity");
+  await click("remove", '[data-section="activities"][data-index="3"]');
+  await click("save");
+  check(last.name === name && last.activities.length === 3, "saved plan");
+  check(get("h3").textContent === name && !get("h3 b"), "escaped title");
+  await click("edit");
+  check(get("input[name=name]").value === name, "editor round trip");
+  state.revision++;
+  push();
+  check(get("#error").textContent.includes("elsewhere"), "conflicting edit");
+  await click("cancel");
+  await click("pace");
+  await click("start");
+  check(last.id === "sample" && last.pace === "short", "start");
+  check(get(".tile").offsetWidth < get(".grid").clientWidth * 0.55, "activity grid");
+  await click("play", '[data-index="1"]');
+  check(get("h1").textContent === "Cake" && get(".timer").textContent.includes("left"), "playing");
+  get("details").open = true;
+  state.now += 601;
+  state.live.current.over = true;
+  state.live.moments[0].status = "fired";
+  state.revision++;
+  push();
+  check(get("details").open && get("[data-action=keep]"), "timer options");
+  check(get("section.warning").textContent.includes("Light the candles"), "scheduled cue");
+  fits();
+  await click("finish");
+  check(get(".tile.done") && !get(".timer"), "finish");
+  await click("end");
+  check(get("h3").textContent === name, "reusable party");
+}
+const result = document.querySelector("#result");
+run(320).then(() => run(1000)).then(() => {
+  result.textContent = "PASS: 320px and 1000px";
+}).catch(error => { result.textContent = `FAIL: ${error.message}`; });
+</script>

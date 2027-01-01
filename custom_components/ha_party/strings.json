@@ -1,0 +1,14 @@
+{
+  "title": "HA Party",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up HA Party",
+        "description": "Add the HA Party sidebar for administrators. Create reusable parties, run activities and schedule moments in Home Assistant’s local time."
+      }
+    },
+    "abort": {
+      "already_configured": "HA Party is already set up. Open HA Party in the sidebar to create another party."
+    }
+  }
+}
