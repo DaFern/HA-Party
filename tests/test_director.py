@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components/ha_party"))
-from director import DEFAULTS, Conflict, empty_state, next_wake, transition
+from director import DEFAULTS, Conflict, empty_state, next_wake, pace_hint, transition
 
 
 class DirectorTests(unittest.TestCase):
@@ -227,3 +227,141 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(next_wake(migrated), wake)
         self.run_command()
         self.assertEqual(self.state, migrated)
+
+    def guests(self):
+        plan = self.state["plans"][self.key]
+        self.run_command("save", id=self.key, **{**plan, "guests": [
+            {"name": "Sam", "on_air": True, "note": "private", "pronunciation": "Sam",
+             "group": "Friends", "source": "person.friend", "line": "Hello Sam"},
+            {"name": "Jo", "group": "Friends", "on_air": True, "source": "person.other"},
+            {"name": "Pat", "line": "Hidden", "group": "Friends"},
+        ]})
+        self.run_command("start", id=self.key)
+        self.session = self.state["live"]["session"]
+        return list(self.state["live"]["guests"])
+
+    def attend(self, op, **kwargs):
+        return self.run_command(op, session=self.session, **kwargs)
+
+    def decision(self, choice):
+        prompt, = self.state["live"]["prompts"].values()
+        return {"op": "answer", "session": self.session, "activity": prompt["activity"],
+                "prompt": prompt["id"], "choice": choice}
+
+    def test_deferred_group_and_undo_are_private_and_once_only(self):
+        sam, jo, pat = self.guests()
+        self.run_command("play", activity_id=self.game)
+        self.attend("check_in", ids=[sam, jo])
+        stale = self.decision("now")
+        self.attend("check_in", ids=[pat])
+        with self.assertRaises(Conflict):
+            transition(self.state, stale, self.now)
+        self.state, events = transition(self.state, self.decision("later"), self.now)
+        self.assertFalse(events)
+        self.assertEqual(self.state["live"]["queued"], [sam, jo, pat])
+        self.attend("leave", ids=[jo])
+        self.attend("undo_guest")
+        self.assertEqual(self.state["live"]["guests"][jo]["status"], "here")
+        self.assertEqual(self.state["live"]["queued"], [sam, pat])
+        self.state = json.loads(json.dumps(self.state))
+        self.state, events = transition(
+            self.state, {"op": "play", "activity_id": self.food, "revision": self.state["revision"]},
+            self.now)
+        self.assertEqual([e["kind"] for e in events], ["activity_done", "welcome", "activity_started"])
+        self.assertEqual(events[1]["generic"], 1)
+        self.assertEqual(events[1]["guests"], [{"name": "Sam", "pronunciation": "Sam", "line": "Hello Sam"}])
+        self.assertNotIn("private", json.dumps(events))
+        self.attend("leave", ids=[sam])
+        self.attend("check_in", ids=[sam])
+        self.assertFalse(self.state["live"]["prompts"])
+        self.assertEqual(self.run_command("finish"), ["activity_done"])
+        self.run_command("end")
+        self.run_command("start", id=self.key)
+        self.assertFalse(self.state["live"]["welcomed"])
+        self.assertEqual(self.state["live"]["guests"][sam]["status"], "expected")
+        with self.assertRaises(Conflict):
+            transition(self.state, stale, self.now)
+
+    def test_presence_is_only_a_grouped_hint(self):
+        sam, jo, _ = self.guests()
+        self.attend("suggest", source="person.friend")
+        rev = self.state["revision"]
+        self.attend("suggest", source="person.friend")
+        self.assertEqual(self.state["revision"], rev)
+        self.attend("suggest", source="person.other")
+        self.assertEqual(next_wake(self.state), self.now.timestamp() + 10)
+        self.now += timedelta(seconds=10)
+        self.assertEqual(self.run_command(), [])
+        prompt, = self.state["live"]["prompts"].values()
+        self.assertTrue(prompt["ready"])
+        self.assertEqual(prompt["ids"], [sam, jo])
+        self.assertEqual(self.state["live"]["guests"][sam]["status"], "expected")
+        self.state, _ = transition(self.state, self.decision("dismiss"), self.now)
+        self.attend("suggest", source="person.friend")
+        self.assertFalse(self.state["live"]["prompts"])
+        self.now += timedelta(minutes=10)
+        self.attend("suggest", source="person.friend")
+        self.state, events = transition(self.state, self.decision("now"), self.now)
+        self.assertEqual([e["kind"] for e in events], ["welcome"])
+        self.attend("undo_guest")
+        self.attend("check_in", ids=[sam])
+        self.assertFalse(self.state["live"]["prompts"])
+
+    def test_walk_in_quiet_cancel_and_empty_plan(self):
+        self.run_command("start", id=self.key)
+        self.session = self.state["live"]["session"]
+        self.attend("walk_in", name="Friend")
+        self.attend("undo_guest")
+        self.assertFalse(self.state["live"]["guests"])
+        self.attend("walk_in", name="Friend")
+        self.state, events = transition(self.state, self.decision("quiet"), self.now)
+        self.assertEqual(events, [])
+        self.run_command("play", activity_id=self.game)
+        self.attend("walk_in", name="Another")
+        self.state, _ = transition(self.state, self.decision("later"), self.now)
+        self.attend("cancel_welcome", ids=self.state["live"]["queued"])
+        self.assertEqual(self.run_command("finish"), ["activity_done"])
+        self.assertFalse(self.state["plans"][self.key]["guests"])
+
+    def test_decisions_expire_and_are_bound_to_activity_and_session(self):
+        self.guests()
+        self.run_command("play", activity_id=self.game)
+        self.now += timedelta(minutes=10)
+        self.run_command()
+        answer = self.decision("extend")
+        for invalid in [{"session": "different"}, {"activity": self.food},
+                        {"prompt": "missing"}, {"choice": "now"}]:
+            with self.assertRaises(Conflict):
+                transition(self.state, {**answer, **invalid}, self.now)
+        self.now += timedelta(minutes=5)
+        with self.assertRaises(Conflict):
+            transition(self.state, answer, self.now)
+        self.run_command()
+        self.state = json.loads(json.dumps(self.state))
+        answer = self.decision("keep")
+        self.run_command("pace")
+        self.state, _ = transition(self.state, answer, self.now)
+        self.assertIsNone(next_wake(self.state))
+        with self.assertRaises(Conflict):
+            transition(self.state, answer, self.now)
+        self.run_command("extend")
+        self.now += timedelta(minutes=10)
+        self.run_command()
+        answer = self.decision("finish")
+        self.now += timedelta(minutes=11)
+        self.assertEqual(self.run_command(), [])
+        self.assertTrue(self.state["live"]["current"]["over"])
+        with self.assertRaises(Conflict):
+            transition(self.state, answer, self.now)
+
+    def test_guest_input_and_pacing(self):
+        plan = self.state["plans"][self.key]
+        for invalid in [{"on_air": 1}, {"source": "light.room"}, {"note": "x" * 501}]:
+            with self.assertRaises(ValueError):
+                self.run_command("save", id=self.key, **{**plan, "guests": [{"name": "Guest", **invalid}]})
+        self.run_command("save", id=self.key, **{**plan, "moments": [{"name": "Cake", "time": "00:14"}]})
+        self.run_command("start", id=self.key)
+        self.run_command("play", activity_id=self.food)
+        self.assertIn("Short pace", pace_hint(self.state, self.now.timestamp()))
+        self.run_command("pace")
+        self.assertFalse(pace_hint(self.state, self.now.timestamp()))

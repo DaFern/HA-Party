@@ -90,7 +90,7 @@ const css = `
   .list { padding:12px 0; border-bottom:1px solid var(--border); }
   .list:last-child { border:0; padding-bottom:0; }
   .list > span { flex:1; overflow-wrap:anywhere; }
-  button,select,input { border:1px solid var(--border); border-radius:12px; color:inherit;
+  button,select,input,textarea { border:1px solid var(--border); border-radius:12px; color:inherit;
     font:inherit; background:var(--card); padding:10px 12px; min-height:44px; max-width:100%; }
   button { cursor:pointer; font-size:14px; font-weight:600; overflow-wrap:anywhere; }
   button:hover { filter:brightness(.95); }
@@ -111,6 +111,13 @@ const css = `
     border-radius:10px; position:sticky; top:4px; z-index:1; }
   label { display:flex; flex-direction:column; font-size:13px; gap:4px; flex:1; }
   label input,label select { width:100%; font-size:16px; padding:8px; }
+  textarea { resize:vertical; width:100%; font-size:16px; }
+  .guest { padding:10px; margin:8px 0; }
+  .guest summary, .roster, .decision { overflow-wrap:anywhere; }
+  .guest label { margin-top:8px; }
+  .guest input[type=checkbox] { width:22px; min-height:22px; }
+  .guest .consent { flex-direction:row; align-items:center; }
+  .decision { border-left:4px solid var(--accent); scroll-margin-top:10px; }
   .editRow { padding:14px 0; border-bottom:1px solid var(--border); }
   .tools button { padding:6px; min-width:40px; }
   .tools { gap:4px; }
@@ -147,6 +154,9 @@ class PartyPanel extends HTMLElement {
     });
     this.body.addEventListener("input", event => this.updateDraft(event.target));
     this.body.addEventListener("invalid", event => {
+      for (let node = event.target; node; node = node.parentElement) {
+        if (node.tagName === "DETAILS") node.open = true;
+      }
       const options = event.target.closest(".options");
       if (options) {
         options.hidden = false;
@@ -200,8 +210,11 @@ class PartyPanel extends HTMLElement {
   connectedCallback() {
     if (this.ha) this.connect();
     this.clock = setInterval(() => this.updateTime(), 1000);
+    this.onNavigate = () => { if (this.state && !this.draft) this.render(); };
+    window.addEventListener("location-changed", this.onNavigate);
   }
   disconnectedCallback() {
+    window.removeEventListener("location-changed", this.onNavigate);
     clearInterval(this.clock);
     this.disconnect();
   }
@@ -210,6 +223,17 @@ class PartyPanel extends HTMLElement {
     this.connection = null;
     this.unsubscribe?.().catch(() => {});
     this.unsubscribe = null;
+    this.link = null;
+    this.error("");
+    this.resetPrivate();
+    this.state = null;
+    this.body.textContent = "Connecting…";
+  }
+  resetPrivate() {
+    this.draft = this.tonight = this.directory = this.editing = null;
+    this.history = [];
+    this.names = this.group = "";
+    this.preview = this.picking = false;
   }
   async connect() {
     this.disconnect();
@@ -223,12 +247,17 @@ class PartyPanel extends HTMLElement {
       if (this.session === session) this.unsubscribe = release;
       else await release();
     } catch {
-      if (this.session === session) this.error("Can’t connect. Check administrator access and refresh.");
+      if (this.session === session) {
+        this.body.textContent = "";
+        this.error("HA Party requires a host invitation or administrator access.");
+      }
     }
   }
   receive(state) {
     const before = this.state?.live;
     const previousRevision = this.state?.revision;
+    if (!state || state.admin === false) this.resetPrivate();
+    if (before?.session !== state?.live?.session) this.directory = null;
     this.state = state;
     if (state) this.offset = state.now - Date.now() / 1000;
     if (this.draft && !this.busy && state && this.draftRevision !== state.revision) {
@@ -256,10 +285,14 @@ class PartyPanel extends HTMLElement {
     this.busy = true;
     this.error("");
     const revision = this.draft ? this.draftRevision : this.state.revision;
+    const connection = this.session;
     this.body.inert = true;
     try {
       const state = await this.ha.callWS({ type: "ha_party/command", command: { ...command, revision } });
+      if (connection !== this.session || !this.state || !state) return;
       this.draft = null;
+      this.history = [];
+      this.names = this.group = "";
       this.tonight = null;
       this.preview = false;
       this.error("");
@@ -268,6 +301,10 @@ class PartyPanel extends HTMLElement {
       if (["save", "start", "end", "play", "edit_tonight", "undo_lineup"].includes(command.op)) this.top();
       if (command.op === "save_as" && this.body.querySelector(".saveResult")) {
         this.body.querySelector(".saveResult").textContent = `Saved as “${command.name.trim()}”.`;
+      }
+      if (["test_host", "set_host"].includes(command.op)) {
+        const result = this.body.querySelector(".hostResult");
+        if (result) result.textContent = command.op === "test_host" ? "Test sent." : "Host list updated.";
       }
     } catch (err) {
       this.error(err.message || "Connection lost. Check the party before retrying.");
@@ -312,11 +349,63 @@ class PartyPanel extends HTMLElement {
     this.render();
     this.focusRow("activities", at);
   }
-  clickAction({ action, id, index, section, template }) {
+  async openHosts() {
+    const session = this.session;
+    try {
+      const users = await this.ha.callWS({ type: "ha_party/directory" });
+      if (this.session !== session || !this.state?.admin || this.draft) return;
+      this.directory = users;
+      this.render();
+      this.body.querySelector(".hosts")?.scrollIntoView({ block: "start" });
+    } catch {
+      this.error("Unable to list host accounts.");
+    }
+  }
+  clickAction({ action, id, index, section, template, choice }) {
     const plan = this.state.plans[id];
     const live = this.state.live;
     const i = Number(index);
     switch (action) {
+      case "hosts":
+        if (!this.directory) return this.openHosts();
+        this.directory = null;
+        break;
+      case "set_host": {
+        const row = this.body.querySelector(`[data-host="${i}"]`);
+        return this.send({ op: action, user: id, mode: row.querySelector(".mode").value,
+          target: row.querySelector(".target").value });
+      }
+      case "remove_host":
+        return this.send({ op: "set_host", user: id, mode: "remove" });
+      case "test_host":
+        return this.send({ op: action, user: id });
+      case "add_guests": {
+        const names = this.names.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+        if (!names.length || this.draft.guests.length + names.length > 200) {
+          return this.error("Enter names for up to 200 guests.");
+        }
+        this.remember();
+        this.draft.guests.push(...names.map(name => ({ name, group: this.group.trim() })));
+        this.names = this.group = "";
+        break;
+      }
+      case "walk_in": {
+        const name = prompt("Name for tonight’s guest (generic welcome)");
+        if (name?.trim()) return this.send({ op: action, session: live.session, name });
+        return;
+      }
+      case "check_in":
+      case "leave":
+      case "cancel_welcome":
+        return this.send({ op: action, ids: id.split(","), session: live.session });
+      case "undo_guest":
+        return this.send({ op: action, session: live.session });
+      case "answer": {
+        const decision = live.prompts.find(p => p.id === id);
+        if (!decision) return this.error("Already handled.");
+        return this.send({ op: action, prompt: id, choice, session: decision.session,
+          activity: decision.activity });
+      }
       case "edit":
       case "duplicate":
       case "tonight":
@@ -327,6 +416,9 @@ class PartyPanel extends HTMLElement {
           ...this.state.plans[live.plan], activities: live.activities,
         }) : plan ? structuredClone(plan) : example(template);
         this.draft.defaults ??= { ...defaults };
+        this.draft.guests ??= [];
+        this.names = this.group = "";
+        this.directory = null;
         if (action === "edit") this.draft.id = id;
         if (action === "duplicate") {
           this.draft.name = uniqueName(plan.name, Object.values(this.state.plans));
@@ -339,9 +431,7 @@ class PartyPanel extends HTMLElement {
         this.top();
         break;
       case "cancel":
-        this.draft = null;
-        this.tonight = null;
-        this.preview = false;
+        this.resetPrivate();
         this.top();
         break;
       case "undo":
@@ -394,6 +484,7 @@ class PartyPanel extends HTMLElement {
         break;
       case "save":
         if (!this.body.querySelector("form").reportValidity()) return;
+        if (this.names.trim()) return this.error("Tap Add guests or clear the names before saving.");
         if (this.tonight) return this.send({
           op: "edit_tonight", session: this.tonight, activities: this.draft.activities,
         });
@@ -434,6 +525,10 @@ class PartyPanel extends HTMLElement {
     this.render();
   }
   updateDraft(field) {
+    if (field.id === "names" || field.id === "group") {
+      this[field.id] = field.value;
+      return;
+    }
     if (field.type === "search") {
       const query = field.value.toLowerCase().trim();
       for (const option of this.body.querySelectorAll(".choice")) {
@@ -447,24 +542,41 @@ class PartyPanel extends HTMLElement {
     const row = field.closest(".editRow")?.dataset;
     const item = row ? this.draft[row.section][Number(row.index)] :
       field.closest(".defaults") ? this.draft.defaults : this.draft;
-    item[field.name] = field.type === "number" ? field.valueAsNumber : field.value;
+    item[field.name] = field.type === "number" ? field.valueAsNumber :
+      field.type === "checkbox" ? field.checked : field.value;
+    if (row?.section === "guests") {
+      field.closest(".editRow").querySelector("summary").textContent = this.guestLabel(item);
+    }
     this.body.querySelector(".estimate").textContent = this.summary();
     if (["short", "minutes"].includes(field.name)) {
       this.validateDurations(field.closest(".lengths"));
     }
   }
   render() {
-    const expanded = this.body.querySelector("details:not(.defaults)")?.open;
-    const settings = this.body.querySelector(".defaults")?.open;
+    const expanded = [...this.body.querySelectorAll("details[open][id]")].map(d => d.id);
     if (!this.state) {
-      this.body.textContent = "HA Party is offline.";
+      this.body.textContent = "HA Party is offline or host access has ended.";
       return;
     }
+    const live = this.state.live;
+    const cohost = this.state.admin === false;
     this.body.innerHTML = this.draft ? this.picking ? this.picker() :
       this.preview ? this.previewPlan() : this.editor() :
-      this.state.live ? this.host(this.state.live) : this.library();
-    if (expanded && this.body.querySelector("details:not(.defaults)")) this.body.querySelector("details:not(.defaults)").open = true;
-    if (settings && this.body.querySelector(".defaults")) this.body.querySelector(".defaults").open = true;
+      (live ? this.host(live) : cohost ? "<section>Waiting for the party to start.</section>" : this.library()) +
+      (cohost ? "" : this.hostSettings());
+    for (const id of expanded) {
+      const details = this.shadowRoot.getElementById(id);
+      if (details) details.open = true;
+    }
+    const key = new URL(location.href).searchParams.get("decision");
+    if (key && this.link !== key && !this.draft) {
+      this.link = key;
+      const card = this.shadowRoot.getElementById(`decision-${key}`);
+      if (card) {
+        card.focus();
+        card.scrollIntoView({ block: "center" });
+      } else this.error("Already handled or expired.");
+    }
     this.body.querySelectorAll(".lengths").forEach(row => this.validateDurations(row));
     this.body.querySelector("form")?.addEventListener("submit", e => {
       e.preventDefault();
@@ -485,11 +597,99 @@ class PartyPanel extends HTMLElement {
       ${plans.map(([id, plan]) => {
         const param = `data-id="${id}"`;
         return `<section class="space"><h3>${escapeText(plan.name)}</h3>
-          <p class="hint">${plan.activities.length} activities · ${plan.moments.length} scheduled moments</p>
+          <p class="hint">${plan.activities.length} activities · ${plan.moments.length} scheduled moments · ${plan.guests?.length || 0} guests</p>
           <div class="row space">${button("start", "Start party", "primary grow", param)}
           ${button("edit", "Edit", "", param)}${button("duplicate", "Duplicate", "", param)}
           ${button("delete", "Delete", "plain danger", param)}</div></section>`;
       }).join("") || '<p class="hint space">Save a party above to host it as often as you like.</p>'}`;
+  }
+  hostSettings() {
+    if (!this.directory) return button("hosts", "Co-hosts & notifications", "plain space");
+    const hosts = this.state.hosts || {};
+    const users = [...this.directory];
+    for (const id of Object.keys(hosts)) {
+      if (!users.some(u => u.id === id)) users.push({ id, name: "Unavailable account", targets: {} });
+    }
+    return `<section class="hosts space"><div class="row spread"><h2>Adult hosts</h2>
+      ${button("hosts", "Close")}</div>
+      <p class="hint">Invite trusted adults only. Access covers attendance and shared decisions for every live party. Add yourself for phone alerts.</p>
+      <p class="hostResult" role="status"></p>
+      ${users.map(({ id, name, targets }, i) => {
+        const saved = hosts[id];
+        const attr = `data-id="${escapeText(id)}" data-index="${i}"`;
+        return `<div class="list" data-host="${i}"><b>${escapeText(name)}</b> · ${saved ? "Host" : "Not invited"}
+          <label class="space">Notify<select class="mode">${[["panel","Panel only"],
+            ["important","Important decisions"],["all","All prompts"]].map(([mode, label]) =>
+              `<option value="${mode}" ${saved?.mode === mode ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+          <label class="space">Companion App<select class="target"><option value="">Choose phone</option>
+          ${Object.entries(targets).map(([value, label]) => `<option value="${escapeText(value)}"
+            ${saved?.target === value ? "selected" : ""}>${escapeText(label)}</option>`).join("")}</select></label>
+          ${saved?.target && !targets[saved.target] ? "<p class='warning'>Phone unavailable. Choose again.</p>" : ""}
+          <div class="row space">${button("set_host", saved ? "Save host" : "Invite host", "", attr)}
+          ${saved?.target ? button("test_host", "Test saved phone", "", attr) : ""}
+          ${saved ? button("remove_host", "Remove", "danger plain", attr) : ""}</div></div>`;
+      }).join("")}</section>`;
+  }
+  guestLabel(guest) {
+    return `${guest.name}${guest.group ? ` · ${guest.group}` : ""} · ${guest.on_air ? "Personal" : "Generic"}`;
+  }
+  guestEditor() {
+    const sources = Object.keys(this.ha.states || {}).filter(id =>
+      /^(person|device_tracker|binary_sensor)\./.test(id));
+    return `<details id="guests"><summary>Guests · ${this.draft.guests.length} (optional)</summary>
+      <label class="space">One name per line or comma-separated<textarea id="names" rows="3">${escapeText(this.names)}</textarea></label>
+      <label>Group (optional)<input id="group" maxlength="64" value="${escapeText(this.group)}"></label>
+      ${button("add_guests", "Add guests", "space")}
+      <p class="hint space">Tap a guest to personalise. Names, pronunciation and welcome lines are shared in welcome events only with permission. Presence only suggests arrivals.</p>
+      <datalist id="sources">${sources.map(id => `<option value="${escapeText(id)}"></option>`).join("")}</datalist>
+      ${this.draft.guests.map((g, i) => {
+        const attr = `data-section="guests" data-index="${i}"`;
+        const input = (field, label, limit, extra = "") => `<label>${label}<input name="${field}"
+          maxlength="${limit}" ${extra} value="${escapeText(g[field] || "")}"></label>`;
+        return `<details class="guest editRow" ${attr}><summary>${escapeText(this.guestLabel(g))}</summary>
+          ${input("name", "Name", 64, "required")}${input("group", "Group", 64)}
+          ${input("note", "Private note · admins only", 500)}
+          ${input("source", "Presence entity · blank for manual", 255, 'list="sources"')}
+          <label class="consent"><input type="checkbox" name="on_air" ${g.on_air ? "checked" : ""}>Permission to use name on air</label>
+          ${input("pronunciation", "Pronunciation", 100)}${input("line", "Welcome line", 240)}
+          ${button("remove", "Remove guest", "plain danger", attr)}</details>`;
+      }).join("")}</details>`;
+  }
+  roster(live) {
+    const guests = Object.entries(live.guests || {});
+    const notes = new Map((this.state.plans[live.plan]?.guests || []).map(g => [g.id, g.note]));
+    const groups = new Map();
+    for (const [key, guest] of guests) {
+      if (guest.group && guest.status === "expected") {
+        if (!groups.has(guest.group)) groups.set(guest.group, []);
+        groups.get(guest.group).push(key);
+      }
+    }
+    const count = status => guests.filter(([, g]) => g.status === status).length;
+    const queued = live.queued || [];
+    return `<details class="roster space" id="attendance"><summary>Here ${count("here")} · Expected ${count("expected")}</summary>
+      <div class="row space">${button("walk_in", "+ Walk-in", "primary")}
+      ${live.undo_guest ? button("undo_guest", "Undo attendance") : ""}</div>
+      <div class="row space">${[...groups].map(([label, ids]) => button("check_in",
+        `Check in ${escapeText(label)} (${ids.length})`, "", `data-id="${ids.join(",")}"`)).join("")}</div>
+      ${guests.map(([id, g]) => `<div class="row list"><span>${escapeText(g.name)}
+        <small>${escapeText(g.group)} · ${g.status}</small>
+        ${this.state.admin && notes.get(id) ? `<details class="guest"><summary>Private note</summary>${escapeText(notes.get(id))}</details>` : ""}</span>
+        ${button(g.status === "here" ? "leave" : "check_in", g.status === "here" ? "Left" :
+          g.status === "left" ? "Back" : "Check in", "", `data-id="${id}"`)}</div>`).join("")}</details>
+      ${queued.length ? `<section><h2>Welcome after this activity</h2>
+      ${queued.map(id => `<div class="row list"><span>${escapeText(live.guests[id].name)}</span>
+        ${button("cancel_welcome", "Cancel welcome", "", `data-id="${id}"`)}</div>`).join("")}</section>` : ""}`;
+  }
+  decisions(live) {
+    return (live.prompts || []).map(p => {
+      const who = p.ids.map(id => live.guests[id].name).join(" & ");
+      const title = who ? `${who} · ${p.kind === "suggestion" ? "Here?" : "Checked in"}` :
+        p.kind === "warning" ? "Five minutes left" : "Time’s up";
+      return `<section class="decision" tabindex="-1" id="decision-${p.id}"><h2>${escapeText(title)}</h2>
+        <div class="row space">${Object.entries(p.choices).map(([value, label]) =>
+          button("answer", escapeText(label), "", `data-id="${p.id}" data-choice="${value}"`)).join("")}</div></section>`;
+    }).join("");
   }
   picker() {
     return `<section class="picker"><h1>Add activity</h1>
@@ -575,7 +775,7 @@ class PartyPanel extends HTMLElement {
       ${this.tonight ? `<p class="hint">This run only. The timer and scheduled moments continue.</p>
         <div class="timer"></div>` :
         `<label class="space">Party name<input name="name" maxlength="64" required value="${escapeText(edit.name)}"></label>
-        <details class="defaults"><summary>Party defaults</summary>
+        <details id="defaults" class="defaults"><summary>Party defaults</summary>
           <p class="hint">For new custom timers and “Use party defaults”.</p>${this.lengths(edit.defaults)}
           <label class="space">Changeover (min, for planning)<input required type="number" name="gap" min="0" max="60" value="${edit.defaults.gap}"></label>
         </details>`}
@@ -584,7 +784,7 @@ class PartyPanel extends HTMLElement {
       ${button("add", "+ Add activity", "", `data-section="activities" ${edit.activities.length >= 40 ? "disabled" : ""}`)}</div>
       <p class="hint">Drag or use the arrows. Times show Normal / Short.</p>
       ${rows("activities")}</section>
-      ${this.tonight ? "" : `<section><h2>Scheduled moments</h2>
+      ${this.tonight ? "" : `${this.guestEditor()}<section><h2>Scheduled moments</h2>
       <p class="hint">Panel reminders and Home Assistant events, once at the next occurrence. The current minute counts. Times use ${escapeText(this.ha.config.time_zone)}, including after midnight.</p>
       ${rows("moments")}${button("add", "+ Add moment", "space", `data-section="moments" ${edit.moments.length >= 40 ? "disabled" : ""}`)}</section>`}
       <div class="row footer">${button("cancel", "Cancel")}
@@ -593,9 +793,17 @@ class PartyPanel extends HTMLElement {
         ${button("save", this.tonight ? "Apply tonight" : "Save party", "primary")}</div></form>`;
   }
   host(live, previewPlan = null) {
+    if (this.state.admin === false) {
+      return `<section class="hero"><div class="eyebrow">Co-host · ${escapeText(live.name)}</div>
+        <h1>${escapeText(live.current?.name || "Socialising")}</h1>
+        ${live.current ? '<div class="timer"></div>' : ""}</section>
+        ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
+        ${this.decisions(live)}${this.roster(live)}`;
+    }
     const plan = previewPlan || this.state.plans[live.plan];
     if (!live.activities) return "<p>Preparing the line-up…</p>";
     const current = live.current;
+    const timerPrompt = live.prompts?.some(p => !p.ids.length);
     const minutes = row => live.pace === "short" ? row.short : row.minutes;
     const labels = { playing: "Playing", must: "Must play", optional: "Optional", skipped: "Skipped", done: "Done" };
     const remaining = live.activities.filter(row => ["optional", "must"].includes(live.status[row.id]));
@@ -606,12 +814,14 @@ class PartyPanel extends HTMLElement {
       current?.warned && current.due ? "Less than five minutes left" : "";
     return `<section class="hero"><div class="eyebrow">${previewPlan ? "Preview" : "Live"} · ${escapeText(plan.name)}</div>
       <h1>${escapeText(current?.name || "Socialising")}</h1>
-      ${current ? `<div class="timer"></div>${notice ? `<p class="warning space" role="status">${notice}</p>` : ""}
-        <div class="row space">${button("finish", "Finish", "primary grow")}${button("extend", "+10 min")}
-        ${button("skip", "Skip")}${current.over ? button("keep", "Keep playing") : ""}</div>` :
+      ${current ? `<div class="timer"></div>${notice && !timerPrompt ? `<p class="warning space" role="status">${notice}</p>` : ""}
+        <div class="row space">${timerPrompt ? "" : button("finish", "Finish", "primary grow") + button("extend", "+10 min")}
+        ${button("skip", "Skip")}${current.over && !timerPrompt ? button("keep", "Keep playing") : ""}</div>` :
         `<p class="hint">Choose an activity when you’re ready.</p>`}
       ${next ? `<p class="space">Next · ${next.time} · ${escapeText(next.name)}</p>` : ""}
       </section>
+      ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
+      ${this.decisions(live)}
       ${last ? `<section class="warning" role="status">Latest moment · ${last.time} · ${escapeText(last.name)}</section>` : ""}
       <div class="row spread"><h2>Activities</h2>${this.paceButton(live.pace)}</div>
       <p class="hint space">${count} must-play left · ${required} min planned. Pace applies to the next activity.</p>
@@ -620,9 +830,10 @@ class PartyPanel extends HTMLElement {
         return button("play", `${escapeText(row.name)}<small>${labels[status]}${status === "playing" ? "" : ` · ${minutes(row)} min`}</small>`,
           `tile ${status}`, `data-id="${row.id}" data-index="${i}" ${status === "playing" ? "disabled" : ""}`);
       }).join("")}</div>
+      ${previewPlan ? "" : this.roster(live)}
       ${previewPlan ? "" : `<div class="row space">${button("tonight", "Edit tonight")}
         ${live.undo ? button("undo_lineup", "Undo line-up edit") : ""}</div>`}
-      <details class="space"><summary>Schedule & priorities</summary>
+      <details id="priorities" class="space"><summary>Schedule & priorities</summary>
       ${live.moments.map(m => `<div class="list row"><b>${m.time}</b><span>${escapeText(m.name)}</span>
         <small>${({ pending: "Upcoming", fired: "Called", missed: "Missed" })[m.status]}</small></div>`).join("")}
       ${live.activities.map(row => `<div class="row list"><span>${escapeText(row.name)}</span>

@@ -4,10 +4,10 @@ Plan a party once and host it from the Home Assistant sidebar. Start with **Birt
 **Games night**, **New Year’s Eve** or a **Blank party**. Pick activities as you go.
 The timer tells you when time is up; the host decides when to move on.
 
-**0.2.0 · Party builder** — local, administrator-only, one party live
-at a time. Includes a searchable activity catalogue, preview, live line-up
-editing, timers, scheduled moments and Home Assistant events. The DJ, guest
-handling, interactive games, music and lighting are
+**0.3.0 · Guests and co-hosts** — one live party at a time. Administrators
+build the plan and invite hosts. Share check-in and timer decisions from
+the panel or the Home Assistant Companion App. The DJ,
+interactive games, music and lighting are
 [planned separately](docs/migration.md). The example activities are timers;
 choosing *Karaoke* won't start a player.
 
@@ -24,9 +24,10 @@ Target: Home Assistant Core 2026.12.2 with the standard frontend.
 4. Open **HA Party** in the sidebar (`/ha-party`). No dashboard resources, YAML,
    cloud accounts or audio devices are required.
 
-Upgrading from 0.1.0? Back up your setup, replace the integration folder,
+Upgrading from 0.1.0 or 0.2.0? Back up your setup, replace the integration folder,
 restart Core and refresh any open panels. Existing plans and the active timer
-gain stable activity IDs automatically. No need to remove the integration.
+gain any missing activity IDs and an empty guest list automatically.
+No need to remove the integration.
 
 ## Build your line-up
 
@@ -45,6 +46,63 @@ Choose **Custom activity** for something completely new: a name is enough.
   includes changeovers (five minutes by default) and flags scheduled moments
   that may overlap if you start now. These are approximate wall-clock estimates,
   not enforced breaks. Set the pace in the library before editing.
+
+## Guests and co-hosts
+
+**Guests are optional.** In the editor, expand **Guests**, paste names (one
+per line or comma-separated), optionally enter a group and tap **Add guests**.
+Tap a name to edit. Save up to 200 guests per plan. Duplicating a party or
+saving tonight as a new plan copies the original guest list and preferences,
+including private notes, but no walk-ins, attendance or outstanding decisions.
+
+- Welcome events default to a generic count. Check **Permission to use name
+  on air** only with consent. This also allows the name in phone prompts.
+  Pronunciation and the welcome line are for public use. Private notes are
+  for administrators only; they aren't sent to phones, co-hosts or events.
+- A presence entity is optional. Pick a `person`, `device_tracker` or
+  `binary_sensor`. A transition to home/on from a known away/off state
+  suggests an arrival; it never checks anyone in or announces them. Dismiss
+  false detections in the panel. Repeated hints are suppressed for ten minutes.
+- During a party, open **Here · Expected** below the activities to check in
+  individuals or a group, add a **Walk-in**, mark someone **Left** or bring
+  them **Back**. Guests need no account or phone. **Undo attendance** reverses
+  the last attendance change, not a welcome already issued. Returns are quiet.
+- Check-in updates the count immediately. Nearby check-ins are grouped for
+  ten seconds before phone delivery; presence suggestions group separately.
+  Choose **Welcome now**, **After this activity** (while playing), or
+  **Quiet check-in**. On a suggestion these choices also confirm attendance.
+  Cancel individual queued welcomes in the panel. Departures cancel them too,
+  even if undone. Only remaining guests are included at the handover.
+- A welcome emits an event; audio needs a separate listener. The panel
+  works without a DJ or phone. Ignored arrivals stay quiet and unconfirmed
+  suggestions leave attendance unchanged.
+
+### Shared decisions
+
+Open **Co-hosts & notifications** as an administrator. Invite only trusted
+adults with active Home Assistant accounts. Invitations apply across this
+workspace's live parties until removed. The sidebar entry is visible to
+other users, but only hosts can read party data. Non-admin hosts see the
+current activity, timer, attendance, queued welcomes and open decisions.
+They can manage attendance and answer decisions, not edit plans or hosts.
+An administrator remains an administrator.
+
+Choose **Panel only**, **Important decisions** (arrivals and expired timers)
+or **All prompts** (also five-minute warnings). For phone delivery, select
+a Companion App phone registered to that account and use **Test saved phone**.
+Add yourself for alerts too. Ambiguous or missing phone destinations are
+excluded. Push delivery can depend on external services and device settings.
+
+Tap a notification to open the decision in `/ha-party`, or use its buttons.
+The panel includes all options when the phone only shows three. HA Party
+checks the responding account against the intended recipient and registration.
+An unverifiable reply can't change the party; use the signed-in panel.
+The first valid answer wins across devices. Matching notifications are
+cleared where supported. An old link shows **Already handled or expired**.
+Warnings expire at the deadline and are replaced by a time-up decision;
+other decisions expire after ten minutes. Ignoring a timer leaves the game
+running. A timing hint includes changeovers before the next scheduled moment.
+Restarting restores pending decisions without replaying delivered alerts.
 
 ## Host a party
 
@@ -90,8 +148,9 @@ The integration records each outcome before sending its event, so an interruptio
 between those steps can lose an event rather than repeat it.
 
 Plans and the active session are stored locally using Home Assistant's storage
-helper. Removing the integration deletes this workspace. Multiple admin panels
-share updates; a command based on an old revision is rejected.
+helper. Removing the integration deletes this workspace. Panels share updates;
+edits based on an old revision are rejected. Answers use a single-use decision
+ID bound to the session and activity, so an unrelated edit doesn't invalidate them.
 
 ### Automation hooks
 
@@ -106,9 +165,10 @@ out of them.
 | `activity_started`, `activity_done`, `activity_skipped` | `name` |
 | `five_minutes`, `time_up` | `name` |
 | `moment` | `name`, `at` (scheduled Unix time in seconds) |
+| `welcome` | `guests` (consenting guests' `name`, `pronunciation`, `line`), `generic` (count of others) |
 
 For example, a `moment` named `Light the candles` can trigger an existing scene.
-The integration itself does not operate devices. Ending the party emits only
+Apart from optional phone notifications, the integration does not operate devices. Ending the party emits only
 `party_ended`, even if an activity is running.
 
 ## Development checks
@@ -123,9 +183,10 @@ node --check custom_components/ha_party/panel.js
 The Director tests require Python 3.11+ with time zone data. The component tests
 also require Home Assistant Core (tested with 2026.12.2 on Python 3.14); they
 skip if Core is absent. They use Core's panel registration, WebSocket handlers
-and event bus, with in-memory storage and a mock HTTP server.
+and event bus, with in-memory storage, simulated phone registrations and
+notification services, and a mock HTTP server.
 
 Open [`tests/panel.html`](tests/panel.html) locally in Chromium. The fixture
 uses a simulated connection and reports `PASS: 320px and 1000px` after exercising
-the catalogue, editor, drag and arrow controls, preview, live edits, undo and
+the catalogue, editor, guest groups, co-host controls, preview, live edits, undo and
 incoming updates. No frontend build is required.

@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Set up HA Party",
-        "description": "Add the HA Party sidebar for administrators. Create reusable parties, run activities and schedule moments in Home Assistant’s local time."
+        "description": "Add the HA Party sidebar. Administrators can create reusable parties, manage guests and invite co-hosts to share live decisions."
       }
     },
     "abort": {

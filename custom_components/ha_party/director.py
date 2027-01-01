@@ -9,6 +9,9 @@ MAX_PLANS = 32
 MAX_ROWS = 40
 MOMENT_GRACE = 60
 WARNING = 5 * 60
+GROUP_WINDOW = 10
+PROMPT_LIFE = 600
+GUEST_OPS = ("check_in", "walk_in", "leave", "undo_guest", "cancel_welcome", "suggest")
 DEFAULTS = {"minutes": 20, "short": 10, "priority": "optional", "gap": 5}
 
 
@@ -17,7 +20,7 @@ class Conflict(ValueError):
 
 
 def empty_state() -> dict:
-    return {"plans": {}, "live": None, "revision": 0}
+    return {"plans": {}, "live": None, "revision": 0, "hosts": {}}
 
 
 def _name(value: object) -> str:
@@ -67,6 +70,30 @@ def _lineup(rows: object, previous: list[dict]) -> list[dict]:
     return activities
 
 
+def _guest(row: dict) -> dict:
+    """Guest preferences are opt-in. Attendance never comes from a plan."""
+    guest = {"name": _name(row.get("name")), "on_air": row.get("on_air", False)}
+    if type(guest["on_air"]) is not bool:
+        raise ValueError("Choose whether to use this name on air.")
+    for field, limit in (("group", 64), ("pronunciation", 100), ("line", 240),
+                         ("note", 500), ("source", 255)):
+        value = row.get(field, "")
+        if not isinstance(value, str) or len(value) > limit or not value.isprintable():
+            raise ValueError(f"Use up to {limit} printable characters for {field}.")
+        guest[field] = value.strip()
+    if guest["source"] and not fullmatch(
+        r"(?:person|device_tracker|binary_sensor)\.[a-z0-9_]+", guest["source"]
+    ):
+        raise ValueError("Select a person, tracker or binary sensor.")
+    return guest
+
+
+def _guests(rows: object) -> list[dict]:
+    if not isinstance(rows, list) or len(rows) > 200 or not all(isinstance(r, dict) for r in rows):
+        raise ValueError("Use up to 200 guests.")
+    return [{"id": uuid4().hex, **_guest(row)} for row in rows]
+
+
 def _plan(data: dict, previous: list[dict]) -> dict:
     """Build a fresh plan from an allow-list, never store client state."""
     defaults = data.get("defaults", DEFAULTS)
@@ -91,12 +118,15 @@ def _plan(data: dict, previous: list[dict]) -> dict:
         "activities": _lineup(data.get("activities"), previous),
         "defaults": {**_settings(defaults), "gap": defaults["gap"]},
         "moments": moments,
+        "guests": _guests(data.get("guests", [])),
     }
 
 
 def _save(plans: dict, data: dict, key: str | None = None) -> None:
     if key is None and len(plans) >= MAX_PLANS:
         raise ValueError("You can save up to 32 parties.")
+    if key and "guests" not in data:
+        data = {**data, "guests": plans[key]["guests"]}
     plan = _plan(data, plans[key]["activities"] if key else [])
     if any(k != key and p["name"].casefold() == plan["name"].casefold()
            for k, p in plans.items()):
@@ -106,7 +136,9 @@ def _save(plans: dict, data: dict, key: str | None = None) -> None:
 
 def _upgrade(state: dict) -> None:
     """Upgrade 0.1 plans and in-flight timers together on the first wake."""
+    state.setdefault("hosts", {})
     for plan in state["plans"].values():
+        plan.setdefault("guests", [])
         if "defaults" not in plan:
             plan["defaults"] = DEFAULTS.copy()
         for row in plan["activities"]:
@@ -121,6 +153,15 @@ def _upgrade(state: dict) -> None:
                 row["priority"] = status
         if current := live["current"]:
             current["id"] = rows[current.pop("index")]["id"]
+    if live and "guests" not in live:
+        live.update(_attendance(state["plans"][live["plan"]]))
+
+
+def _attendance(plan: dict) -> dict:
+    return {
+        "guests": {g["id"]: {**g, "status": "expected"} for g in plan["guests"]},
+        "welcomed": [], "queued": [], "prompts": {}, "hinted": {},
+    }
 
 
 def _next_time(now: datetime, clock: str) -> int:
@@ -149,6 +190,7 @@ def _start(key: str, plan: dict, now: datetime, pace: str) -> dict:
         "session": uuid4().hex,
         "started": int(now.timestamp()),
         "pace": pace,
+        **_attendance(plan),
         "activities": deepcopy(plan["activities"]),
         "status": {row["id"]: row["priority"] for row in plan["activities"]},
         "current": None,
@@ -161,14 +203,198 @@ def next_wake(state: dict) -> int | None:
     if not (live := state["live"]):
         return None
     times = [m["at"] for m in live["moments"] if m["status"] == "pending"]
+    for prompt in live.get("prompts", {}).values():
+        times.append(prompt["send_at"] if not prompt["ready"] else prompt["expires"])
     current = live["current"]
     if current and current["due"] and not current["over"]:
         times.append(current["due"] - (0 if current["warned"] else WARNING))
     return min(times, default=None)
 
 
+def _playing(live: dict) -> str | None:
+    return live["current"]["id"] if live["current"] else None
+
+
+def _prompt(live: dict, kind: str, stamp: int, ids=()) -> None:
+    """Never change the subjects of an issued action in place."""
+    send_at = stamp
+    if ids:
+        send_at += GROUP_WINDOW
+        for key, old in list(live["prompts"].items()):
+            if (old["kind"] == kind and old["send_at"] > stamp
+                    and old["activity"] == _playing(live)):
+                send_at = old["send_at"]
+                ids = list(dict.fromkeys([*old["ids"], *ids]))
+                del live["prompts"][key]
+    expires = live["current"]["due"] if kind == "warning" else stamp + PROMPT_LIFE
+    key = uuid4().hex
+    live["prompts"][key] = {
+        "id": key, "session": live["session"], "activity": _playing(live),
+        "kind": kind, "ids": list(ids), "send_at": send_at,
+        "ready": send_at <= stamp, "expires": expires,
+    }
+
+
+def _withdraw(live: dict, ids: list, stamp: int) -> None:
+    """Cancel for these guests only; reissue any remaining group with a fresh ID."""
+    live["queued"] = [k for k in live["queued"] if k not in ids]
+    for key, prompt in list(live["prompts"].items()):
+        if not set(ids).intersection(prompt["ids"]):
+            continue
+        del live["prompts"][key]
+        remaining = [k for k in prompt["ids"] if k not in ids]
+        if remaining and stamp < prompt["expires"]:
+            _prompt(live, prompt["kind"], stamp, remaining)
+
+
+def _welcome(live: dict, ids: list, events: list) -> None:
+    """Build a new public payload; never forward a guest record."""
+    speakers = []
+    generic = 0
+    for key in ids:
+        guest = live["guests"][key]
+        if guest["status"] != "here" or key in live["welcomed"]:
+            continue
+        live["welcomed"].append(key)
+        if guest["on_air"]:
+            speakers.append({k: guest[k] for k in ("name", "pronunciation", "line")})
+        else:
+            generic += 1
+    if speakers or generic:
+        events.append({"kind": "welcome", "guests": speakers, "generic": generic})
+
+
+def _arrive(live: dict, ids: list, stamp: int) -> list:
+    guests = live["guests"]
+    _withdraw(live, ids, stamp)
+    live["undo_guest"] = {k: guests[k]["status"] for k in ids}
+    first = [k for k in ids if guests[k]["status"] == "expected" and k not in live["welcomed"]]
+    for key in ids:
+        guests[key]["status"] = "here"
+    return first
+
+
+def _attendance_command(live: dict, cmd: dict, stamp: int) -> None:
+    if cmd.get("session") != live["session"]:
+        raise Conflict("That party has ended.")
+    op = cmd["op"]
+    guests = live["guests"]
+    if op == "suggest":
+        ids = [k for k, g in guests.items()
+               if g["source"] and g["source"] == cmd.get("source")
+               and g["status"] == "expected" and k not in live["welcomed"]
+               and live["hinted"].get(k, 0) <= stamp]
+        if ids:
+            for key in ids:
+                live["hinted"][key] = stamp + PROMPT_LIFE
+            _prompt(live, "suggestion", stamp, ids)
+        return
+    if op == "undo_guest":
+        if not (undo := live.pop("undo_guest", None)):
+            raise Conflict("No attendance change to undo.")
+        _withdraw(live, list(undo), stamp)
+        for key, status in undo.items():
+            if status is None:
+                del guests[key]
+            else:
+                guests[key]["status"] = status
+        return
+    if op == "walk_in":
+        if len(guests) >= 200:
+            raise ValueError("The guest list is full.")
+        key = uuid4().hex
+        guests[key] = {"id": key, **_guest({"name": cmd.get("name")}), "status": "here"}
+        live["undo_guest"] = {key: None}
+        _prompt(live, "arrival", stamp, [key])
+        return
+    ids = cmd.get("ids")
+    if not (isinstance(ids, list) and 0 < len(ids) <= len(guests)
+            and all(isinstance(k, str) and k in guests for k in ids)
+            and len(set(ids)) == len(ids)):
+        raise ValueError("Select guests from tonight’s list.")
+    if op == "cancel_welcome":
+        if not all(k in live["queued"] for k in ids):
+            raise Conflict("Already handled.")
+        _withdraw(live, ids, stamp)
+    elif op == "leave":
+        if any(guests[k]["status"] != "here" for k in ids):
+            raise Conflict("Check who is here first.")
+        _withdraw(live, ids, stamp)
+        live["undo_guest"] = dict.fromkeys(ids, "here")
+        for key in ids:
+            guests[key]["status"] = "left"
+    else:
+        if any(guests[k]["status"] == "here" for k in ids):
+            raise Conflict("Already checked in.")
+        if first := _arrive(live, ids, stamp):
+            _prompt(live, "arrival", stamp, first)
+
+
+def choices(prompt: dict) -> dict:
+    """The same choices are offered in the panel and on the phones."""
+    if not prompt["ids"]:
+        return {"finish": "Finish", "extend": "+10 min", "keep": "Keep playing"}
+    options = {"now": "Welcome now"}
+    if prompt["activity"]:
+        options["later"] = "After this activity"
+    options["quiet"] = "Quiet check-in"
+    if prompt["kind"] == "suggestion":
+        options["dismiss"] = "Dismiss"
+    return options
+
+
+def pace_hint(state: dict, stamp: int) -> str:
+    """Estimate the time until the next fixed moment, including handovers."""
+    live = state["live"]
+    upcoming = next((m for m in live["moments"] if m["status"] == "pending"), None)
+    must = [a for a in live["activities"] if live["status"][a["id"]] == "must"]
+    if not upcoming or not must:
+        return ""
+    current = live["current"]
+    start = max(stamp, (current or {}).get("due") or stamp)
+    gap = state["plans"][live["plan"]]["defaults"]["gap"]
+    available = (upcoming["at"] - start) // 60 - gap * (len(must) - int(not current))
+    duration = "short" if live["pace"] == "short" else "minutes"
+    if sum(a[duration] for a in must) <= available:
+        return ""
+    if duration == "minutes" and sum(a["short"] for a in must) <= available:
+        return "Must-play games run past the next moment. Try Short pace."
+    return "Even Short pace is tight. Consider moving a game after the next moment."
+
+
+def _answer(live: dict, cmd: dict, stamp: int, events: list) -> None:
+    key, choice = cmd.get("prompt"), cmd.get("choice")
+    prompt = live["prompts"].get(key) if isinstance(key, str) else None
+    if (not prompt or stamp >= prompt["expires"]
+            or cmd.get("session") != live["session"] or prompt["session"] != live["session"]
+            or cmd.get("activity", "") != prompt["activity"] or prompt["activity"] != _playing(live)
+            or not isinstance(choice, str) or choice not in choices(prompt)):
+        raise Conflict("Already handled or expired. Check the current party.")
+    del live["prompts"][key]
+    if not (ids := prompt["ids"]):
+        _activity(live, {"op": choice}, stamp, events)
+        return
+    if choice == "dismiss":
+        return
+    if prompt["kind"] == "suggestion":
+        ids = _arrive(live, ids, stamp)
+    if choice == "now":
+        _welcome(live, ids, events)
+    elif choice == "later":
+        live["queued"].extend(ids)
+
+
 def _tick(live: dict, stamp: int, events: list) -> None:
     """Persist outcomes before announcing. Never replay stale scheduled cues."""
+    for key, prompt in list(live["prompts"].items()):
+        if stamp >= prompt["expires"]:
+            del live["prompts"][key]
+        elif prompt["activity"] != _playing(live):
+            del live["prompts"][key]
+            if prompt["ids"]:
+                _prompt(live, prompt["kind"], stamp, prompt["ids"])
+        elif stamp >= prompt["send_at"]:
+            prompt["ready"] = True
     for moment in live["moments"]:
         if moment["status"] != "pending" or moment["at"] > stamp:
             continue
@@ -184,9 +410,11 @@ def _tick(live: dict, stamp: int, events: list) -> None:
     left = current["due"] - stamp
     if left <= 0:
         current.update(warned=True, over=True)
+        _prompt(live, "time_up", stamp)
         events.append({"kind": "time_up", "name": current["name"]})
     elif left <= WARNING and not current["warned"]:
         current["warned"] = True
+        _prompt(live, "warning", stamp)
         events.append({"kind": "five_minutes", "name": current["name"]})
 
 
@@ -241,6 +469,7 @@ def _activity(live: dict, cmd: dict, stamp: int, events: list) -> None:
     elif not current or op not in ("finish", "skip", "extend", "keep"):
         raise ValueError("That control is unavailable.")
 
+    live["prompts"] = {k: p for k, p in live["prompts"].items() if p["ids"]}
     if op == "extend":
         current.update(due=max(stamp, current["due"] or 0) + 600, warned=False, over=False)
         return
@@ -253,6 +482,8 @@ def _activity(live: dict, cmd: dict, stamp: int, events: list) -> None:
         live["status"][current["id"]] = status
         events.append({"kind": "activity_" + status, "name": current["name"]})
         live["current"] = None
+        _welcome(live, live["queued"], events)
+        live["queued"] = []
     if op == "play":
         duration = row["short" if live["pace"] == "short" else "minutes"] * 60
         live["current"] = {
@@ -267,7 +498,8 @@ def transition(state: dict, cmd: dict | None, now: datetime) -> tuple[dict, list
     """Apply one host command or clock wakeup to an isolated candidate."""
     if now.tzinfo is None:
         raise ValueError("A local timezone is required.")
-    if cmd is not None and (
+    # A decision has its own single-use revision, independent of unrelated edits.
+    if cmd is not None and cmd.get("op") != "answer" and (
         type(cmd.get("revision")) is not int or cmd["revision"] != state["revision"]
     ):
         raise Conflict("Party updated elsewhere. Review the latest controls.")
@@ -280,10 +512,16 @@ def transition(state: dict, cmd: dict | None, now: datetime) -> tuple[dict, list
         op = cmd.get("op")
         if not isinstance(op, str):
             raise ValueError("Choose a command.")
-        if live:
+        if op == "answer":
+            if not live:
+                raise Conflict("Already handled. That party has ended.")
+            _answer(live, cmd, stamp, events)
+        elif live:
             if op == "end":
                 events.append({"kind": "party_ended"})
                 candidate["live"] = None
+            elif op in GUEST_OPS:
+                _attendance_command(live, cmd, stamp)
             elif op in ("edit_tonight", "undo_lineup"):
                 _edit_tonight(live, cmd)
             elif op == "save_as":

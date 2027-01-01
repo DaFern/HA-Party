@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+from copy import deepcopy
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 
 import probatio
@@ -11,17 +13,30 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
 )
-from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.helpers.event import (
+    async_track_point_in_utc_time,
+    async_track_state_change_event,
+)
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, PANEL, TITLE
-from .director import Conflict, empty_state, next_wake, transition
+from .director import (
+    GUEST_OPS,
+    Conflict,
+    choices,
+    empty_state,
+    next_wake,
+    pace_hint,
+    transition,
+)
+from .notifications import Phones, configure, destinations, directory, eligible
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 _LOGGER = logging.getLogger(__name__)
@@ -43,10 +58,76 @@ class Host:
         self.lock = asyncio.Lock()
         self.cancel = None
         self.closed = False
+        self.phones = Phones(self)
+        self.stop_phone = hass.bus.async_listen("mobile_app_notification_action", self.phones.respond)
+        self.stop_presence = None
+        self.watching = None
+
+    def allowed(self, user):
+        return user.is_active and (user.is_admin or user.id in self.state.get("hosts", {}))
 
     @callback
-    def snapshot(self) -> dict:
-        return {**self.state, "now": int(dt_util.now().timestamp())}
+    def snapshot(self, user) -> dict | None:
+        """Project on every send, including command replies and revocation."""
+        if not self.allowed(user):
+            return None
+        stamp = int(dt_util.now().timestamp())
+        live = self.state["live"]
+        result = {"revision": self.state["revision"], "now": stamp,
+                  "plans": {}, "live": None, "admin": user.is_admin}
+        if user.is_admin:
+            result["plans"] = self.state["plans"]
+            result["hosts"] = {
+                uid: {"mode": host["mode"], "target": host["target"]}
+                for uid, host in self.state.get("hosts", {}).items()
+            }
+        if not live or "guests" not in live:
+            return result
+        current = live["current"]
+        view = result["live"] = {
+            "session": live["session"], "name": self.state["plans"][live["plan"]]["name"],
+            "current": {k: current[k] for k in ("id", "name", "due", "over", "warned")}
+            if current else None,
+            "guests": {key: {k: guest[k] for k in ("name", "group", "status")}
+                       for key, guest in live["guests"].items()},
+            "prompts": [{**p, "choices": choices(p)} for p in live["prompts"].values()],
+            "queued": live["queued"], "undo_guest": bool(live.get("undo_guest")),
+            "hint": pace_hint(self.state, stamp),
+        }
+        if user.is_admin:
+            view.update({k: live[k] for k in ("plan", "activities", "status", "pace", "moments")})
+            view["undo"] = bool(live.get("undo"))
+        return result
+
+    @callback
+    def watch_presence(self):
+        live = self.state["live"]
+        session = live and live["session"]
+        if self.watching == session:
+            return
+        self.watching = session
+        if self.stop_presence:
+            self.stop_presence()
+            self.stop_presence = None
+        if not live:
+            return
+        sources = {g["source"] for g in live["guests"].values() if g["source"]}
+
+        @callback
+        def changed(event):
+            old, new = event.data["old_state"], event.data["new_state"]
+            if (old and new and old.state not in ("on", "home", "unknown", "unavailable")
+                    and new.state in ("on", "home")):
+                self.hass.async_create_task(self.suggest(session, new.entity_id))
+
+        if sources:
+            self.stop_presence = async_track_state_change_event(self.hass, list(sources), changed)
+
+    async def suggest(self, session, source):
+        try:
+            await self.apply({"op": "suggest", "session": session, "source": source})
+        except Conflict:
+            pass  # The party ended before this hint acquired the lock.
 
     @callback
     def schedule(self, retry: bool = False) -> None:
@@ -69,32 +150,81 @@ class Host:
             _LOGGER.exception("Unable to process a party timer")
             self.schedule(retry=True)
 
-    async def apply(self, command: dict | None) -> None:
+    async def apply(self, command: dict | None, *, user=None, phone=None) -> None:
+        if command and command.get("op") == "test_host":
+            if self.closed or not user or not user.is_admin or not user.is_active:
+                raise PermissionError
+            await self.phones.test(command.get("user"))
+            return
         async with self.lock:
             if self.closed:
                 raise Conflict("HA Party is offline.")
-            candidate, events = transition(self.state, command, dt_util.now())
+            op = command.get("op") if command else None
+            if user is not None:
+                if (not self.allowed(user) or op == "suggest"
+                        or (not user.is_admin and op not in (*GUEST_OPS, "answer"))):
+                    raise PermissionError
+                if phone is not None and (
+                    self.state["hosts"].get(user.id) != phone or not eligible(user)
+                    or (user.id, phone["target"]) not in destinations(self.hass)
+                ):
+                    raise PermissionError
+            if op == "set_host":
+                if command.get("revision") != self.state["revision"]:
+                    raise Conflict("Hosts changed. Review the latest list.")
+                candidate, events = deepcopy(self.state), []
+                await configure(self.hass, candidate, command)
+                candidate["revision"] += 1
+            else:
+                if op == "suggest":
+                    if not self.state["live"]:
+                        return
+                    command = {**command, "revision": self.state["revision"]}
+                candidate, events = transition(self.state, command, dt_util.now())
             if candidate != self.state:
                 await self.store.async_save(candidate)
                 # Core can log some I/O errors without raising them.
                 if await self.store.async_load() != candidate:
                     raise OSError("Could not verify party state")
-                self.state = candidate
+                previous, self.state = self.state, candidate
                 async_dispatcher_send(self.hass, SIGNAL)
                 for event in events:
                     self.hass.bus.async_fire(f"{DOMAIN}_event", event)
+                self.phones.changed(previous)
+            self.watch_presence()
             self.schedule()
 
     async def close(self) -> None:
         async with self.lock:
             self.closed = True
+            self.stop_phone()
+            if self.stop_presence:
+                self.stop_presence()
             if self.cancel:
                 self.cancel()
                 self.cancel = None
 
 
-@websocket_api.websocket_command({"type": f"{DOMAIN}/subscribe"})
+def require_host(handler):
+    @wraps(handler)
+    @callback
+    def check(hass, connection, msg):
+        host = hass.data.get(DOMAIN)
+        if not connection.user.is_admin and (not host or not host.allowed(connection.user)):
+            raise Unauthorized
+        return handler(hass, connection, msg)
+    return check
+
+
+@websocket_api.websocket_command({"type": f"{DOMAIN}/directory"})
 @websocket_api.require_admin
+@websocket_api.async_response
+async def host_directory(hass, connection, msg):
+    connection.send_result(msg["id"], await directory(hass))
+
+
+@websocket_api.websocket_command({"type": f"{DOMAIN}/subscribe"})
+@require_host
 @callback
 def subscribe(hass, connection, msg):
     """Push snapshots on changes, including initial load and reconnect."""
@@ -103,8 +233,7 @@ def subscribe(hass, connection, msg):
     @callback
     def send():
         host = hass.data.get(DOMAIN)
-        if connection.user.is_admin:
-            connection.send_event(request_id, host.snapshot() if host else None)
+        connection.send_event(request_id, host.snapshot(connection.user) if host else None)
 
     connection.subscriptions[request_id] = async_dispatcher_connect(hass, SIGNAL, send)
     connection.send_result(request_id)
@@ -115,7 +244,7 @@ def subscribe(hass, connection, msg):
     "type": f"{DOMAIN}/command",
     probatio.Required("command"): dict,
 })
-@websocket_api.require_admin
+@require_host
 @websocket_api.async_response
 async def handle_command(hass, connection, msg):
     """Apply one revision-checked command from the host panel."""
@@ -123,7 +252,9 @@ async def handle_command(hass, connection, msg):
         connection.send_error(msg["id"], "unavailable", "HA Party is offline.")
         return
     try:
-        await host.apply(msg["command"])
+        await host.apply(msg["command"], user=connection.user)
+    except PermissionError:
+        connection.send_error(msg["id"], "unauthorized", "Host access required.")
     except Conflict as err:
         connection.send_error(msg["id"], "conflict", str(err))
     except ValueError as err:
@@ -131,7 +262,7 @@ async def handle_command(hass, connection, msg):
     except OSError:
         connection.send_error(msg["id"], "save_failed", "Unable to verify the save.")
     else:
-        connection.send_result(msg["id"], host.snapshot())
+        connection.send_result(msg["id"], host.snapshot(connection.user))
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -139,7 +270,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     await hass.http.async_register_static_paths([
         StaticPathConfig(MODULE, str(Path(__file__).with_name("panel.js")), False)
     ])
-    for handler in (subscribe, handle_command):
+    for handler in (subscribe, handle_command, host_directory):
         websocket_api.async_register_command(hass, handler)
     return True
 
@@ -154,7 +285,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await panel_custom.async_register_panel(
         hass, frontend_url_path=PANEL, webcomponent_name="ha-party-panel",
         sidebar_title=TITLE, sidebar_icon="mdi:party-popper",
-        module_url=MODULE, require_admin=True,
+        module_url=MODULE, require_admin=False,
     )
     hass.data[DOMAIN] = host
     async_dispatcher_send(hass, SIGNAL)

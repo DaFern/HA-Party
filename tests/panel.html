@@ -35,7 +35,7 @@ async function run(width) {
   };
   const row = i => `.editRow[data-section=activities][data-index="${i}"]`;
   let push, last;
-  const state = { plans: {}, revision: 0, live: null, now: 1000 };
+  const state = { plans: {}, revision: 0, live: null, now: 1000, admin: true, hosts: {} };
   const name = 'Garden <b>party</b> & "friends"';
   window.confirm = () => true;
   window.prompt = () => "Next weekend";
@@ -50,21 +50,48 @@ async function run(width) {
       },
     },
     async callWS({type, command}) {
+      if (type === "ha_party/directory") {
+        return [{ id: "host", name: "Second host", targets: { phone: "mobile_app_test" } }];
+      }
       check(type === "ha_party/command" && command.revision === state.revision, "command revision");
       last = command;
       if (command.op === "save") {
         const { name, activities, moments, defaults } = command;
         state.plans.sample = {
-          name, moments, defaults,
+          name, moments, defaults, guests: command.guests,
           activities: activities.map((a, i) => ({...a, id: `game${i}`})),
         };
+      } else if (command.op === "set_host") {
+        state.hosts[command.user] = { mode: command.mode, target: command.target };
+      } else if (command.op === "test_host") {
+        check(command.user === "host", "test phone");
       } else if (command.op === "start") {
         const activities = structuredClone(state.plans.sample.activities);
         state.live = {
           plan: command.id, pace: command.pace, current: null, session: "run1",
+          guests: Object.fromEntries(state.plans.sample.guests.map((g, i) =>
+            [`g${i}`, { name: g.name, group: g.group, status: "expected" }])),
+          queued: [], prompts: [], name,
           activities, status: Object.fromEntries(activities.map(a => [a.id, a.priority])),
           moments: state.plans.sample.moments.map(m => ({...m, status: "pending"})),
         };
+      } else if (command.op === "check_in") {
+        check(command.ids.join(",") === "g0,g1", "household together");
+        for (const id of command.ids) state.live.guests[id].status = "here";
+        state.live.prompts.push({ id: "welcome", session: "run1", activity: "game1",
+          kind: "arrival", ids: command.ids, choices: { later: "After this activity" } });
+      } else if (command.op === "answer") {
+        check(command.prompt === "welcome" && command.session === "run1" &&
+          command.activity === "game1" && command.choice === "later", "shared decision");
+        state.live.queued = state.live.prompts.pop().ids;
+      } else if (command.op === "cancel_welcome") {
+        state.live.queued = state.live.queued.filter(k => !command.ids.includes(k));
+      } else if (command.op === "walk_in") {
+        state.live.guests.new = { name: command.name, status: "here", group: "" };
+        state.live.undo_guest = true;
+      } else if (command.op === "undo_guest") {
+        delete state.live.guests.new;
+        state.live.undo_guest = false;
       } else if (command.op === "play") {
         const game = state.live.activities.find(a => a.id === command.activity_id);
         state.live.current = {
@@ -120,11 +147,21 @@ async function run(width) {
   input(`${row(3)} [name=name]`, "Sing along");
   check(get(`${row(3)} [name=minutes]`).value === "32", "custom defaults");
   await click("remove", '[data-section="activities"][data-index="3"]');
+  get("#guests").open = true;
+  input("#names", "Sam <b>guest</b>\nJo");
+  input("#group", "Neighbours");
+  await click("add_guests");
+  get(".guest").open = true;
+  input(".guest [name=note]", "Private note");
+  get(".guest [name=on_air]").click();
+  check(get(".guest summary").textContent.includes("Personal") && !get(".guest summary b"), "guest consent");
   await click("preview");
   check(get("[inert] .tile.must") && !last && !get("h3 b"), "private preview, no command");
   await click("preview");
   await click("save");
   check(last.name === name && last.activities.length === 3, "saved plan");
+  check(last.guests.length === 2 && last.guests[0].note === "Private note" &&
+    last.guests[0].on_air && last.guests[1].group === "Neighbours", "save guests");
   check(get("h3").textContent === name && !get("h3 b"), "escaped title");
   await click("duplicate");
   check(get("input[name=name]").value === `${name} (2)`, "duplicate plan");
@@ -143,11 +180,35 @@ async function run(width) {
   push();
   check(get("#error").textContent.includes("elsewhere"), "conflicting edit");
   await click("cancel");
+  await click("hosts");
+  input(".mode", "important");
+  input(".target", "phone");
+  await click("set_host");
+  check(last.user === "host" && last.mode === "important" && last.target === "phone", "invite host");
+  await click("test_host");
+  check(get(".hostResult").textContent.includes("Test sent"), "test feedback");
+  await click("hosts");
   await click("pace");
   await click("start");
   check(last.id === "sample" && last.pace === "short", "start");
   check(get(".tile").offsetWidth < get(".grid").clientWidth * 0.55, "activity grid");
   await click("play", '[data-index="1"]');
+  get("#attendance").open = true;
+  check(get("#attendance summary").textContent.includes("Expected 2"), "expected count");
+  await click("check_in", '[data-id="g0,g1"]');
+  check(get("#attendance").open && get("#attendance summary").textContent.includes("Here 2"), "check in");
+  state.admin = false;
+  push();
+  check(!get("[data-action=end]") && !get("[data-action=hosts]") && !get(".tile") &&
+    !get("#body").textContent.includes("Private note"), "restricted co-host view");
+  await click("answer");
+  await click("cancel_welcome", '[data-id="g1"]');
+  await click("walk_in");
+  check(get("#attendance summary").textContent.includes("Here 3"), "walk-in");
+  await click("undo_guest");
+  check(get("#attendance summary").textContent.includes("Here 2"), "undo guest");
+  state.admin = true;
+  push();
   check(get("h1").textContent === "Cake" && get(".timer").textContent.includes("left"), "playing");
   await click("tonight");
   check(get(`${row(1)} [data-action=remove]`).disabled, "running game protected");
@@ -169,7 +230,7 @@ async function run(width) {
   await click("undo_lineup");
   check(get(".playing").dataset.index === "1" && !get(".grid").textContent.includes("Mystery game"),
     "undo tonight");
-  get("details").open = true;
+  get("#priorities").open = true;
   await click("save_as");
   check(get(".saveResult").textContent.includes("Next weekend"), "copy feedback");
   state.now += 601;
@@ -177,7 +238,7 @@ async function run(width) {
   state.live.moments[0].status = "fired";
   state.revision++;
   push();
-  check(get("details").open && get("[data-action=keep]"), "timer options");
+  check(get("#priorities").open && get("[data-action=keep]"), "timer options");
   check(get("section.warning").textContent.includes("Light the candles"), "scheduled cue");
   fits();
   await click("finish");
