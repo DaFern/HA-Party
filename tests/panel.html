@@ -28,10 +28,17 @@ async function run(width) {
     check(!get("#error").textContent, get("#error").textContent);
     fits();
   };
+  const input = (selector, value) => {
+    const field = get(selector);
+    field.value = value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const row = i => `.editRow[data-section=activities][data-index="${i}"]`;
   let push, last;
   const state = { plans: {}, revision: 0, live: null, now: 1000 };
   const name = 'Garden <b>party</b> & "friends"';
   window.confirm = () => true;
+  window.prompt = () => "Next weekend";
   panel.hass = {
     config: { time_zone: "Europe/London" },
     connection: {
@@ -46,22 +53,38 @@ async function run(width) {
       check(type === "ha_party/command" && command.revision === state.revision, "command revision");
       last = command;
       if (command.op === "save") {
-        const { name, activities, moments } = command;
-        state.plans.sample = { name, activities, moments };
+        const { name, activities, moments, defaults } = command;
+        state.plans.sample = {
+          name, moments, defaults,
+          activities: activities.map((a, i) => ({...a, id: `game${i}`})),
+        };
       } else if (command.op === "start") {
+        const activities = structuredClone(state.plans.sample.activities);
         state.live = {
-          plan: command.id, pace: command.pace, current: null,
-          status: state.plans.sample.activities.map(a => a.priority),
+          plan: command.id, pace: command.pace, current: null, session: "run1",
+          activities, status: Object.fromEntries(activities.map(a => [a.id, a.priority])),
           moments: state.plans.sample.moments.map(m => ({...m, status: "pending"})),
         };
       } else if (command.op === "play") {
+        const game = state.live.activities.find(a => a.id === command.activity_id);
         state.live.current = {
-          index: command.index, name: state.plans.sample.activities[command.index].name,
+          id: game.id, name: game.name,
           due: state.now + 600, warned: false, over: false,
         };
-        state.live.status[command.index] = "playing";
+        state.live.status[game.id] = "playing";
+      } else if (command.op === "edit_tonight") {
+        check(command.session === state.live.session && !command.moments, "scoped live edit");
+        const live = state.live;
+        live.undo = { activities: live.activities, status: live.status };
+        live.activities = command.activities.map((r, i) => ({...r, id: r.id || `new${i}`}));
+        live.status = Object.fromEntries(live.activities.map(r => [r.id, live.status[r.id] || r.priority]));
+      } else if (command.op === "undo_lineup") {
+        Object.assign(state.live, state.live.undo);
+        delete state.live.undo;
+      } else if (command.op === "save_as") {
+        check(command.session === "run1" && command.name === "Next weekend", "save new plan");
       } else if (command.op === "finish") {
-        state.live.status[state.live.current.index] = "done";
+        state.live.status[state.live.current.id] = "done";
         state.live.current = null;
       } else if (command.op === "end") {
         state.live = null;
@@ -72,15 +95,48 @@ async function run(width) {
     },
   };
   await click("new", '[data-template="Birthday"]');
-  const field = get("input[name=name]");
-  field.value = name;
-  field.dispatchEvent(new Event("input", { bubbles: true }));
+  input("input[name=name]", name);
+  get(".defaults").open = true;
+  input(".defaults [name=minutes]", "32");
   await click("add", '[data-section="activities"]');
-  check(panel.shadowRoot.activeElement.name === "name", "focus on new activity");
+  input("[type=search]", "puzzle");
+  check(get(".choice:not([hidden])").textContent.includes("Puzzle race"), "search");
+  await click("pick", ".choice:not([hidden])");
+  check(get(`${row(3)} [name=minutes]`).value === "25", "catalogue settings");
+  await click("reset", '[data-index="3"]');
+  check(get(`${row(3)} [name=minutes]`).value === "32", "use party defaults");
+  input(`${row(3)} [name=short]`, "42");
+  await click("settings", '[data-index="3"]');
+  await click("save");
+  check(!last && !get(`${row(3)} .options`).hidden, "reveal invalid duration before save");
+  input(`${row(3)} [name=short]`, "10");
   await click("remove", '[data-section="activities"][data-index="3"]');
+  await click("undo");
+  check(get(`${row(3)} [name=name]`).value === "Puzzle race", "undo removal");
+  await click("remove", '[data-section="activities"][data-index="3"]');
+  await click("add", '[data-section="activities"]');
+  await click("pick", ":not(.choice)");
+  check(panel.shadowRoot.activeElement.name === "name", "focus on new activity");
+  input(`${row(3)} [name=name]`, "Sing along");
+  check(get(`${row(3)} [name=minutes]`).value === "32", "custom defaults");
+  await click("remove", '[data-section="activities"][data-index="3"]');
+  await click("preview");
+  check(get("[inert] .tile.must") && !last && !get("h3 b"), "private preview, no command");
+  await click("preview");
   await click("save");
   check(last.name === name && last.activities.length === 3, "saved plan");
   check(get("h3").textContent === name && !get("h3 b"), "escaped title");
+  await click("duplicate");
+  check(get("input[name=name]").value === `${name} (2)`, "duplicate plan");
+  await click("copy", '[data-index="1"]');
+  check(get(`${row(2)} [name=name]`).value === "Cake (2)", "duplicate activity");
+  await click("up", '[data-index="2"]');
+  check(get(`${row(1)} [name=name]`).value === "Cake (2)", "move up");
+  const dataTransfer = new DataTransfer();
+  get(`${row(1)} .handle`).dispatchEvent(new DragEvent("dragstart", { bubbles: true, dataTransfer }));
+  get(row(3)).dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
+  check(get(`${row(3)} [name=name]`).value === "Cake (2)", "drag to last");
+  await click("cancel");
   await click("edit");
   check(get("input[name=name]").value === name, "editor round trip");
   state.revision++;
@@ -93,7 +149,29 @@ async function run(width) {
   check(get(".tile").offsetWidth < get(".grid").clientWidth * 0.55, "activity grid");
   await click("play", '[data-index="1"]');
   check(get("h1").textContent === "Cake" && get(".timer").textContent.includes("left"), "playing");
+  await click("tonight");
+  check(get(`${row(1)} [data-action=remove]`).disabled, "running game protected");
+  check(get(".estimate").textContent.includes("0 must-play"), "exclude current game");
+  await click("remove", '[data-index="0"]');
+  await click("add", '[data-section="activities"]');
+  await click("pick", ":not(.choice)");
+  input(`${row(2)} [name=name]`, "Mystery game");
+  state.now += 301;
+  state.live.current.warned = true;
+  state.revision++;
+  push();
+  check(get(`${row(2)} [name=name]`).value === "Mystery game", "warning preserves draft");
+  await click("save");
+  check(get(".playing").dataset.id === "game1" && get(".playing").dataset.index === "0",
+    "stable current activity");
+  check(get(".grid").textContent.includes("Mystery game") && get(".timer").textContent.includes("left"),
+    "apply tonight");
+  await click("undo_lineup");
+  check(get(".playing").dataset.index === "1" && !get(".grid").textContent.includes("Mystery game"),
+    "undo tonight");
   get("details").open = true;
+  await click("save_as");
+  check(get(".saveResult").textContent.includes("Next weekend"), "copy feedback");
   state.now += 601;
   state.live.current.over = true;
   state.live.moments[0].status = "fired";

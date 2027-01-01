@@ -70,7 +70,15 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(frontend.async_panel_exists(self.hass, "ha-party"))
         key = await self.create()
         await self.host.apply({"op": "start", "id": key, "revision": 1})
-        await self.host.apply({"op": "play", "index": 0, "revision": 2})
+        game = self.host.state["live"]["activities"][0]["id"]
+        await self.host.apply({"op": "play", "activity_id": game, "revision": 2})
+        await self.host.apply({
+            "op": "edit_tonight", "revision": 3, "session": self.host.state["live"]["session"],
+            "activities": [
+                {"name": "Food", "minutes": 10, "short": 5, "priority": "optional"},
+                *self.host.state["live"]["activities"],
+            ],
+        })
         self.assertIsNotNone(self.host.cancel)
         await party.async_unload_entry(self.hass, self.entry)
         self.assertIsNone(self.host.cancel)
@@ -83,6 +91,8 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         self.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
         await self.hass.async_block_till_done()
         self.assertTrue(self.store.state["live"]["current"]["over"])
+        self.assertEqual(self.store.state["live"]["current"]["id"], game)
+        self.assertEqual(self.store.state["live"]["activities"][1]["id"], game)
         self.assertEqual([e["kind"] for e in self.events],
                          ["party_started", "activity_started", "time_up"])
         self.assertEqual(len({e["session"] for e in self.events}), 1)

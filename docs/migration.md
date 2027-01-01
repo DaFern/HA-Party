@@ -5,7 +5,7 @@ device-specific automations. HA Party starts with the reusable scheduling
 rules. It does not import an existing installation. Keep the original setup
 available until the features you rely on have been rehearsed.
 
-## Available in 0.1.0
+## Available in 0.2.0
 
 Recreate each occasion as a saved plan. Use activities for things the host
 chooses to start and moments for things that happen at a particular clock
@@ -16,6 +16,10 @@ The Director applies commands to a copy of the workspace. The host serialises
 updates, checks revisions, saves and verifies the result, then publishes events
 and panel updates. It schedules only the next deadline. Saved plans are separate
 from the current run's pace, priorities, progress and absolute deadlines.
+Duplicate a plan to adapt it for another occasion. Each live run has a separate
+line-up with stable activity IDs. Edit tonight and its undo affect that line-up
+without moving a deadline, re-firing a moment or replacing the saved plan.
+Existing 0.1.0 sessions convert their positional progress to IDs on first wake.
 
 ## Proposed next stages
 

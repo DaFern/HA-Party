@@ -4,9 +4,10 @@ Plan a party once and host it from the Home Assistant sidebar. Start with **Birt
 **Games night**, **New Year’s Eve** or a **Blank party**. Pick activities as you go.
 The timer tells you when time is up; the host decides when to move on.
 
-**0.1.0 · First development version** — local, administrator-only, one party live
-at a time. Includes a plan editor, host controls, timers, scheduled moments and
-Home Assistant events. The DJ, guest handling, games, music and lighting are
+**0.2.0 · Party builder** — local, administrator-only, one party live
+at a time. Includes a searchable activity catalogue, preview, live line-up
+editing, timers, scheduled moments and Home Assistant events. The DJ, guest
+handling, interactive games, music and lighting are
 [planned separately](docs/migration.md). The example activities are timers;
 choosing *Karaoke* won't start a player.
 
@@ -23,6 +24,28 @@ Target: Home Assistant Core 2026.12.2 with the standard frontend.
 4. Open **HA Party** in the sidebar (`/ha-party`). No dashboard resources, YAML,
    cloud accounts or audio devices are required.
 
+Upgrading from 0.1.0? Back up your setup, replace the integration folder,
+restart Core and refresh any open panels. Existing plans and the active timer
+gain stable activity IDs automatically. No need to remove the integration.
+
+## Build your line-up
+
+Try **Games night → Save party → Duplicate**. Call the copy **Summer picnic**.
+Remove Board games and use **+ Add activity** to find **Scavenger hunt**.
+Choose **Custom activity** for something completely new: a name is enough.
+
+- Search by name, description or equipment. Each starter is a timer with
+  suggested lengths. Use **Settings** on an activity to change its priority
+  and durations. **Party defaults** sets the values for new custom timers and
+  **Use party defaults** resets just the selected card.
+- Drag the grip or use the up/down arrows to reorder. Duplicate a card for a
+  second round, rename it and give it its own settings. **Undo** reverses draft
+  changes before you save.
+- **Preview** shows the host screen without starting anything. The estimate
+  includes changeovers (five minutes by default) and flags scheduled moments
+  that may overlap if you start now. These are approximate wall-clock estimates,
+  not enforced breaks. Set the pace in the library before editing.
+
 ## Host a party
 
 - Choose a starting point, give the party a name and add any activities or
@@ -36,6 +59,15 @@ Target: Home Assistant Core 2026.12.2 with the standard frontend.
 - **Finish** marks an activity done, **Skip** marks it skipped. Both return you
   to socialising. Tap any completed or skipped tile to play it again. Adjust
   session priorities in **Schedule & priorities**.
+- Rain halfway through the picnic? Open **Edit tonight**, swap the hunt for
+  Charades and tap **Apply tonight**. Your original plan, running timer and
+  scheduled moments stay intact. You can move the running activity; finish it
+  before renaming, removing or changing its settings.
+- **Undo line-up edit** restores the previous line-up until another activity
+  starts, finishes, is skipped or has its priority changed. It never rewinds
+  the clock. To keep the improvised plan, choose **Schedule & priorities →
+  Save as new party** before ending. This copies the activities, settings
+  and scheduled times with fresh IDs and no progress.
 - Activities longer than five minutes get a five-minute warning. **+10 min**
   adds ten minutes to the deadline or, if overdue, to the current time.
   **Keep playing** clears an expired timer. Nothing ends automatically.
@@ -95,4 +127,5 @@ and event bus, with in-memory storage and a mock HTTP server.
 
 Open [`tests/panel.html`](tests/panel.html) locally in Chromium. The fixture
 uses a simulated connection and reports `PASS: 320px and 1000px` after exercising
-the editor, host controls and incoming updates. No frontend build is required.
+the catalogue, editor, drag and arrow controls, preview, live edits, undo and
+incoming updates. No frontend build is required.
