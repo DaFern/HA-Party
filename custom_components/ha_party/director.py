@@ -128,6 +128,15 @@ def _save(plans: dict, data: dict, key: str | None = None) -> None:
     if key and "guests" not in data:
         data = {**data, "guests": plans[key]["guests"]}
     plan = _plan(data, plans[key]["activities"] if key else [])
+    for section in ("guests", "moments"):
+        available = {r["id"] for r in plans[key][section]} if key else set()
+        for row, supplied in zip(plan[section], data.get(section, []), strict=True):
+            old = supplied.get("id")
+            if isinstance(old, str) and old in available:
+                available.remove(old)
+                row["id"] = old
+            elif "id" not in row:
+                row["id"] = uuid4().hex
     if any(k != key and p["name"].casefold() == plan["name"].casefold()
            for k, p in plans.items()):
         raise ValueError("Choose a different party name.")
@@ -141,7 +150,7 @@ def _upgrade(state: dict) -> None:
         plan.setdefault("guests", [])
         if "defaults" not in plan:
             plan["defaults"] = DEFAULTS.copy()
-        for row in plan["activities"]:
+        for row in plan["activities"] + plan["moments"] + plan["guests"]:
             if "id" not in row:
                 row["id"] = uuid4().hex
     live = state["live"]

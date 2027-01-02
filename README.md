@@ -4,10 +4,10 @@ Plan a party once and host it from the Home Assistant sidebar. Start with **Birt
 **Games night**, **New Year’s Eve** or a **Blank party**. Pick activities as you go.
 The timer tells you when time is up; the host decides when to move on.
 
-**0.3.0 · Guests and co-hosts** — one live party at a time. Administrators
-build the plan and invite hosts. Share check-in and timer decisions from
-the panel or the Home Assistant Companion App. The DJ,
-interactive games, music and lighting are
+**0.4.0 · DJ studio** — one live party at a time. Administrators
+build plans, invite hosts and optionally prepare a personalised radio show.
+Share check-in and timer decisions from the panel or the Home Assistant
+Companion App. Interactive games, multi-room music and lighting are
 [planned separately](docs/migration.md). The example activities are timers;
 choosing *Karaoke* won't start a player.
 
@@ -24,9 +24,9 @@ Target: Home Assistant Core 2026.12.2 with the standard frontend.
 4. Open **HA Party** in the sidebar (`/ha-party`). No dashboard resources, YAML,
    cloud accounts or audio devices are required.
 
-Upgrading from 0.1.0 or 0.2.0? Back up your setup, replace the integration folder,
+Upgrading from an earlier version? Back up your setup, replace the integration folder,
 restart Core and refresh any open panels. Existing plans and the active timer
-gain any missing activity IDs and an empty guest list automatically.
+gain missing IDs automatically. The DJ starts disabled.
 No need to remove the integration.
 
 ## Build your line-up
@@ -73,7 +73,7 @@ including private notes, but no walk-ins, attendance or outstanding decisions.
   **Quiet check-in**. On a suggestion these choices also confirm attendance.
   Cancel individual queued welcomes in the panel. Departures cancel them too,
   even if undone. Only remaining guests are included at the handover.
-- A welcome emits an event; audio needs a separate listener. The panel
+- A welcome emits an event and can cue the optional DJ. The panel
   works without a DJ or phone. Ignored arrivals stay quiet and unconfirmed
   suggestions leave attendance unchanged.
 
@@ -103,6 +103,71 @@ Warnings expire at the deadline and are replaced by a time-up decision;
 other decisions expire after ten minutes. Ignoring a timer leaves the game
 running. A timing hint includes changeovers before the next scheduled moment.
 Restarting restores pending decisions without replaying delivered alerts.
+
+## Optional DJ studio
+
+Save a **Birthday** party, then choose **DJ studio** next to it. Try **Radio
+show**, give the show and presenter names, and select **Warm radio host**.
+For a quieter party, choose **Announcements only**, or leave **No DJ** set.
+
+1. Under **Advanced**, select a configured Home Assistant TTS entity (including
+   a compatible Gemini voice), or leave **Uploads only** selected. Choose a
+   language and try **Audition here** with different voices. This uses the same
+   sample each time. Review the provider request before accepting a possible
+   charge. Delivery and pronunciation guidance go in a separate style option
+   only when supported. The language setting selects speech, not translation.
+2. In **Show notes**, optionally add a spoken running joke and follow-up.
+   House rules and topics to avoid are private reminders for your review.
+   Tick activities that need silence. **Save presenter** to refresh the cue
+   sheet. English scripts are proposed locally from the plan and personality;
+   the optional AI voice comes from your chosen engine.
+3. Review **Running order**. Expand a cue to **Edit words**. Write only what
+   should be heard. Personal welcomes use consenting guests' public details.
+   Never put private information, answers or directions in spoken fields or
+   uploads. The host is responsible for checking the actual recording.
+4. **Prepare missing** lists the proposed requests, including words, engine
+   and options. Check what may leave your home. **Generate** processes one
+   cue at a time. **Pause after this take**, or reopen after interruption and
+   use **Prepare missing** again: matching saved takes are skipped, even if
+   not yet approved. Check the last unfinished request before retrying;
+   a provider may charge even when no result arrives.
+5. Alternatively, upload a private MP3, WAV or Ogg file (up to 1.5 MB per
+   take). **Listen** compares takes on this device. Use **Retake** on a single
+   cue, **Approve** the preferred version, then **Publish approved**. Keep up
+   to six takes per cue; discard unused takes to make room. Keep clips under
+   50 seconds. A failed retake leaves the published version playable.
+
+Changing the spoken draft preserves the last publication until replacement.
+Changing the underlying cue, such as renaming an activity, withdraws its
+publication for review. Removing activities, moments, guest consent or joke
+lines retires those cues and their takes. Duplicates copy presenter settings,
+not recordings. Plan deletion removes associated takes. Keep your originals.
+Audio stays in private Home Assistant storage, accessible to administrators;
+the integration uses authenticated WebSocket transfers, no public clip URLs.
+Backups may contain private content. Your TTS provider's own policies apply.
+
+### Live sound
+
+Start the party and expand the DJ strip. Choose **Listen here** on one
+administrator device, allow browser audio and keep the panel connected.
+One panel can claim each cue; claims expire after 55 seconds. Re-enable
+output after reconnecting. This version plays through the browser; it needs
+a connection to Home Assistant but published clips need no internet or TTS.
+
+- **On air** includes optional links. **Essentials** drops queued chatter.
+  **Quiet** stops speech and discards the queue. Quiet activities defer
+  welcomes; leaving removes a guest's pending welcome.
+- A player selected under **Advanced** supplies track changes for timing.
+  No commands go to that player. **Play next** releases a waiting cue or
+  requests an unused link while socialising. Without a player, event cues
+  play at the next gap and optional links are manual. Use **Skip link**
+  or **Stop speaking** as needed.
+- **Confirm tie** during a game cues a tiebreak line. **Sign off** cues
+  the closing before you end. Missing recordings may prompt a manual
+  announcement. A generic welcome can cover walk-ins or missing names.
+- Only **Say something** can request fresh speech during a party. Review
+  the provider request, listen privately, then confirm sending the preview
+  to the on-air output. The single-use preview expires after two minutes.
 
 ## Host a party
 
@@ -183,10 +248,11 @@ node --check custom_components/ha_party/panel.js
 The Director tests require Python 3.11+ with time zone data. The component tests
 also require Home Assistant Core (tested with 2026.12.2 on Python 3.14); they
 skip if Core is absent. They use Core's panel registration, WebSocket handlers
-and event bus, with in-memory storage, simulated phone registrations and
-notification services, and a mock HTTP server.
+and event bus, with in-memory storage, simulated TTS, playback clients,
+phone registrations and notification services, and a mock HTTP server.
 
 Open [`tests/panel.html`](tests/panel.html) locally in Chromium. The fixture
 uses a simulated connection and reports `PASS: 320px and 1000px` after exercising
 the catalogue, editor, guest groups, co-host controls, preview, live edits, undo and
-incoming updates. No frontend build is required.
+incoming updates, private auditions, paused batches and simulated live
+playback. No frontend build is required.

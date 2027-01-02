@@ -117,6 +117,14 @@ const css = `
   .guest label { margin-top:8px; }
   .guest input[type=checkbox] { width:22px; min-height:22px; }
   .guest .consent { flex-direction:row; align-items:center; }
+  .studio summary,.studio label,.studio small { overflow-wrap:anywhere; }
+  .studio label { margin-top:8px; }
+  .studio details { margin:10px 0; padding:10px; }
+  .studio .take { border-left:3px solid var(--border); padding-left:10px; }
+  .studio .published { border-color:var(--accent); }
+  .studio .cue summary { font-size:15px; }
+  .radio button { padding:8px; }
+  .radio details { margin:8px 0 0; padding:8px; }
   .decision { border-left:4px solid var(--accent); scroll-margin-top:10px; }
   .editRow { padding:14px 0; border-bottom:1px solid var(--border); }
   .tools button { padding:6px; min-width:40px; }
@@ -147,9 +155,14 @@ class PartyPanel extends HTMLElement {
       <header><ha-menu-button></ha-menu-button>HA Party</header>
       <main><div id="error" role="alert"></div><div id="body">Connecting…</div></main></div>`;
     this.body = this.shadowRoot.querySelector("#body");
+    this.dj = new DJ(this);
     this.menu = this.shadowRoot.querySelector("ha-menu-button");
     this.body.addEventListener("click", event => {
       const target = event.target.closest("button[data-action]");
+      if (target?.dataset.action.startsWith("dj_")) {
+        if (!this.busy) this.dj.action(target.dataset);
+        return;
+      }
       if (target && !this.busy) this.clickAction(target.dataset);
     });
     this.body.addEventListener("input", event => this.updateDraft(event.target));
@@ -194,6 +207,7 @@ class PartyPanel extends HTMLElement {
     });
     this.body.addEventListener("change", event => {
       const field = event.target;
+      if (field.dataset.dj) this.dj.changed(field);
       if (field.dataset.priority !== undefined && !this.busy) {
         this.send({ op: "priority", activity_id: field.dataset.priority, value: field.value });
       }
@@ -219,6 +233,8 @@ class PartyPanel extends HTMLElement {
     this.disconnect();
   }
   disconnect() {
+    this.connection?.removeEventListener?.("disconnected", this.onLost);
+    this.dj.reset();
     this.session = null;
     this.connection = null;
     this.unsubscribe?.().catch(() => {});
@@ -239,6 +255,8 @@ class PartyPanel extends HTMLElement {
     this.disconnect();
     const session = this.session = Symbol();
     this.connection = this.ha.connection;
+    this.onLost = () => { this.dj.reset(); this.receive(null); };
+    this.connection.addEventListener?.("disconnected", this.onLost);
     try {
       const release = await this.connection.subscribeMessage(state => {
         if (this.session !== session) return;
@@ -260,6 +278,7 @@ class PartyPanel extends HTMLElement {
     if (before?.session !== state?.live?.session) this.directory = null;
     this.state = state;
     if (state) this.offset = state.now - Date.now() / 1000;
+    this.dj.receive(before, state);
     if (this.draft && !this.busy && state && this.draftRevision !== state.revision) {
       // Timer and moment updates don't invalidate an activity-only draft.
       const live = state.live;
@@ -421,6 +440,7 @@ class PartyPanel extends HTMLElement {
         this.directory = null;
         if (action === "edit") this.draft.id = id;
         if (action === "duplicate") {
+          this.draft.copy_from = id;
           this.draft.name = uniqueName(plan.name, Object.values(this.state.plans));
           this.draft.activities.forEach(row => delete row.id);
         }
@@ -499,7 +519,7 @@ class PartyPanel extends HTMLElement {
         return;
       }
       case "delete":
-        if (confirm(`Delete the saved party “${plan.name}”?`)) this.send({ op: "delete", id });
+        if (confirm(`Delete the saved party “${plan.name}” and all its recordings?`)) this.send({ op: "delete", id });
         return;
       case "start":
         if (confirm(`Start “${plan.name}” now?`)) this.send({ op: "start", id, pace: this.pace });
@@ -560,7 +580,7 @@ class PartyPanel extends HTMLElement {
     }
     const live = this.state.live;
     const cohost = this.state.admin === false;
-    this.body.innerHTML = this.draft ? this.picking ? this.picker() :
+    this.body.innerHTML = this.dj.sheet ? this.dj.studio() : this.draft ? this.picking ? this.picker() :
       this.preview ? this.previewPlan() : this.editor() :
       (live ? this.host(live) : cohost ? "<section>Waiting for the party to start.</section>" : this.library()) +
       (cohost ? "" : this.hostSettings());
@@ -600,6 +620,7 @@ class PartyPanel extends HTMLElement {
           <p class="hint">${plan.activities.length} activities · ${plan.moments.length} scheduled moments · ${plan.guests?.length || 0} guests</p>
           <div class="row space">${button("start", "Start party", "primary grow", param)}
           ${button("edit", "Edit", "", param)}${button("duplicate", "Duplicate", "", param)}
+          ${button("dj_open", `${icon("microphone")} DJ studio`, "", param)}
           ${button("delete", "Delete", "plain danger", param)}</div></section>`;
       }).join("") || '<p class="hint space">Save a party above to host it as often as you like.</p>'}`;
   }
@@ -822,6 +843,7 @@ class PartyPanel extends HTMLElement {
       </section>
       ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
       ${this.decisions(live)}
+      ${live.radio ? this.dj.controls(live) : ""}
       ${last ? `<section class="warning" role="status">Latest moment · ${last.time} · ${escapeText(last.name)}</section>` : ""}
       <div class="row spread"><h2>Activities</h2>${this.paceButton(live.pace)}</div>
       <p class="hint space">${count} must-play left · ${required} min planned. Pace applies to the next activity.</p>
@@ -852,6 +874,363 @@ class PartyPanel extends HTMLElement {
     const seconds = Math.abs(left);
     timer.textContent = !due ? "No timer" :
       `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} ${left < 0 ? "over" : "left"}`;
+  }
+}
+
+// Studio data is fetched only on demand. No audio or scripts in live snapshots.
+class DJ {
+  constructor(panel) {
+    this.panel = panel;
+    this.reset();
+  }
+  reset() {
+    this.stopAudio();
+    this.epoch = Symbol();
+    this.sheet = this.plan = this.info = this.review = this.claim = null;
+    this.output = this.working = this.paused = this.dirty = false;
+    this.message = "";
+  }
+  receive(before, state) {
+    const live = state?.live;
+    if (!state?.admin || before?.session !== live?.session) this.reset();
+    if (!state?.admin) return;
+    if (this.sheet && !this.working && state.revision !== this.revision) {
+      this.panel.error("Another host changed this party. Reopen the studio to review it.");
+    }
+    if (this.item && live?.radio?.speaking !== this.item) this.stopAudio();
+    if (live?.radio?.mode === "quiet" || live?.radio?.quiet) this.stopAudio();
+    this.pump();
+  }
+  stopAudio() {
+    clearTimeout(this.cutoff);
+    if (this.player) {
+      this.player.onended = this.player.onerror = null;
+      this.player.pause();
+      URL.revokeObjectURL(this.player.src);
+      this.player.removeAttribute("src");
+    }
+    this.player = this.item = null;
+  }
+  play(clip, item = null, after = null, seconds = 50) {
+    this.stopAudio();
+    const bytes = Uint8Array.from(atob(clip.data), c => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], { type: clip.mime }));
+    const player = this.player = new Audio(url);
+    this.item = item;
+    const finish = failed => {
+      if (this.player !== player) return;
+      this.stopAudio();
+      if (failed) this.panel.error("Playback failed or timed out. Check browser audio permissions.");
+      if (item) this.live("dj_done", { item, failed });
+      else {
+        if (!failed) after?.();
+        this.pump();
+      }
+    };
+    this.cutoff = setTimeout(() => finish(true), seconds * 1000);
+    player.onended = () => finish(false);
+    player.onerror = () => finish(true);
+    player.play().catch(() => finish(true));
+  }
+  async live(op, data = {}) {
+    const p = this.panel, state = p.state, epoch = this.epoch;
+    if (!state?.live?.radio) return;
+    try {
+      const result = await p.ha.callWS({ type: "ha_party/command", command: {
+        op, revision: state.revision, session: state.live.session, ...data,
+      } });
+      if (this.epoch !== epoch || !p.state?.admin) return;
+      const { clip, ...snapshot } = result;
+      if (snapshot.revision >= p.state.revision) p.receive(snapshot);
+      return clip;
+    } catch (err) {
+      if (epoch === this.epoch) p.error(err.message || "Check the live DJ controls.");
+    }
+  }
+  async pump() {
+    const p = this.panel, radio = p.state?.live?.radio;
+    if (!this.output || this.player || this.claim || !radio?.ready || !radio.next) return;
+    const item = this.claim = radio.next.id;
+    const start = performance.now();
+    const clip = await this.live("dj_claim", { item });
+    if (this.claim !== item) return;
+    this.claim = null;
+    if (!clip || p.state?.live?.radio?.speaking !== item) return;
+    const remaining = 50 - (performance.now() - start) / 1000;
+    if (!this.output || remaining <= 0) return this.live("dj_done", { item, failed: true });
+    this.play(clip, item, null, remaining);
+  }
+  controls(live) {
+    const r = live.radio;
+    const modes = [["on", "On air"], ["essentials", "Essentials"], ["quiet", "Quiet"]];
+    const disabled = r.quiet || r.mode === "quiet" ? "disabled" : "";
+    return `<section class="radio">
+      <div class="row">${modes.filter(([key]) => r.links || key !== "on").map(([key, name]) =>
+        button("dj_mode", name, r.mode === key ? "primary" : "",
+          `data-choice="${key}" aria-pressed="${r.mode === key}"`)).join("")}</div>
+      <details id="dj-controls" ${!this.output && r.next ? "open" : ""}>
+      <summary>${escapeText(r.show)} · ${r.quiet ? "Quiet activity" : r.speaking ? "Speaking" :
+        this.output ? "Listening here" : "Output off here"}</summary>
+      <p class="hint space">Keep one administrator panel open for sound. Playback uses this device.</p>
+      ${button("dj_output", this.output ? "Disable here" : "Listen here", "space")}
+      ${r.next ? `<p class="space">Next · ${escapeText(r.next.label)} ${r.ready ? "" : "· Waiting for a gap"}</p>` : ""}
+      <div class="row space">${button("dj_next", "Play next", "", disabled)}
+      ${button("dj_skip", "Skip link", "", r.next ? "" : "disabled")}
+      ${button("dj_stop", "Stop speaking", "danger")}
+      ${live.current ? button("dj_tie", "Confirm tie", "", disabled) : ""}
+      ${button("dj_close", "Sign off", "", disabled)}
+      ${button("dj_say", "Say something", "", this.working || r.speaking ? "disabled" : disabled)}</div>
+      </details>${r.notice ? `<p class="warning space">${escapeText(r.notice)}</p>` : ""}</section>`;
+  }
+  async call(op, params = {}) {
+    const p = this.panel, live = p.state.live, epoch = this.epoch;
+    const result = await p.ha.callWS({ type: "ha_party/studio", command: {
+      op, plan: live?.plan || this.plan, session: live?.session,
+      revision: this.sheet ? this.revision : p.state.revision, ...params,
+    } });
+    if (epoch !== this.epoch) throw Error("Session ended.");
+    if (result.sheet) {
+      this.sheet = result.sheet;
+      this.revision = result.revision;
+      this.review = null;
+      this.dirty = false;
+    }
+    return result;
+  }
+  async options() {
+    this.info = null;
+    if (this.sheet.profile.engine) {
+      const { engine, language } = this.sheet.profile;
+      this.info = await this.call("provider", { profile: { engine, language } });
+    }
+  }
+  changed(field) {
+    if (!this.sheet || this.working) return;
+    const key = field.dataset.dj, c = this.sheet.profile;
+    if (key === "quiet") {
+      c.quiet = [...this.panel.body.querySelectorAll("[data-dj=quiet]:checked")].map(el => el.value);
+    } else c[key] = field.value;
+    this.dirty = true;
+    this.review = null;
+    if (key === "engine" || key === "language") {
+      c.voice = "";
+      if (key === "engine") c.language = "";
+      this.action({ action: "dj_options" });
+    } else if (key === "mode") this.panel.render();
+  }
+  async audition(text) {
+    const live = this.panel.state.live;
+    const params = live ? { text } : { profile: this.sheet.profile };
+    const reviewed = await this.call("quote", params);
+    if (!confirm(`Generate one private preview? Provider charges may apply.\n${this.describe(reviewed)}\n\n${reviewed.text}`)) return;
+    const clip = await this.call("audition", { ...params, reviewed });
+    if (live && (this.claim || this.panel.state.live.radio.speaking ||
+        this.panel.state.live.radio.quiet || this.panel.state.live.radio.mode === "quiet")) {
+      throw Error("Another cue started. Wait for a gap.");
+    }
+    this.play(clip, null, live ? () => {
+      if (confirm(`Send this preview to the on-air output now?\n${reviewed.text}`)) {
+        this.live("dj_say", { preview: clip.preview });
+      }
+    } : null);
+  }
+  describe(spec) {
+    return `${spec.engine} · ${spec.language} · ${spec.options.voice || "Default voice"}\n` +
+      (spec.options.style ? `Direction only: ${spec.options.style}` : "No performance directions sent.");
+  }
+  async batch() {
+    const entries = Object.entries(this.review);
+    this.paused = false;
+    this.stopAudio();
+    for (const [i, [cue, reviewed]] of entries.entries()) {
+      if (this.paused) break;
+      this.message = `Recording ${i + 1} of ${entries.length} · ${this.sheet.cards[cue].label}`;
+      this.panel.render();
+      await this.call("record", { cue, reviewed });
+    }
+    this.message = this.paused ? "Paused. Use Prepare missing to resume." : "Ready for review.";
+  }
+  async action({ action, id, choice }) {
+    const p = this.panel, epoch = this.epoch, live = p.state.live;
+    if (action === "dj_pause") { this.paused = true; return; }
+    if (live && action !== "dj_say") {
+      if (action === "dj_output") {
+        this.output = !this.output;
+        if (!this.output && this.item) this.live("dj_stop");
+        if (!this.output) this.stopAudio();
+        p.render();
+        return this.pump();
+      }
+      if (action === "dj_stop" || choice === "quiet") this.stopAudio();
+      return this.live(action, { mode: choice, item: live.radio.next?.id });
+    }
+    if (this.working) return;
+    this.working = true;
+    this.message = "";
+    p.error("");
+    try {
+      if (action === "dj_say") {
+        if (!this.output) throw Error("Choose Listen here before previewing an on-air message.");
+        const line = prompt("Private preview first. What should the presenter say?");
+        if (line?.trim()) await this.audition(line);
+        return;
+      }
+      if (action === "dj_exit") {
+        if (!this.dirty || confirm("Leave without saving presenter settings?")) {
+          this.reset();
+          p.render();
+          p.top();
+        }
+        return;
+      }
+      if (action === "dj_open") {
+        this.plan = id;
+        p.directory = null;
+        await this.call("open");
+        p.top();
+        await this.options();
+        return;
+      }
+      if (action === "dj_options") return await this.options();
+      if (action === "dj_sample") return await this.audition();
+      if (action === "dj_profile") {
+        const old = this.sheet.cards, c = this.sheet.profile;
+        if (["joke", "callback"].some(k => old[k]?.takes.length && !c[k].trim()) &&
+            !confirm("Removing a running joke or callback also deletes its takes. Continue?")) return;
+        await this.call("profile", { profile: this.sheet.profile });
+        this.message = "Presenter saved.";
+        return;
+      }
+      if (action === "dj_silence") { this.stopAudio(); return; }
+      if (this.dirty) throw Error("Save presenter settings before editing takes.");
+      if (action === "dj_review") {
+        this.review = await this.call("review", { cues: id ? [id] : this.missing() });
+        p.top();
+      } else if (action === "dj_back") this.review = null;
+      else if (action === "dj_record") await this.batch();
+      else if (action === "dj_publish") {
+        await this.call("publish");
+        this.message = "Approved takes published.";
+      } else if (action === "dj_script") {
+        const text = prompt("Spoken words only", this.sheet.cards[id].text);
+        if (text?.trim()) await this.call("script", { cue: id, text });
+      } else if (action === "dj_upload") {
+        const file = p.shadowRoot.getElementById(`file-${id}`).files[0];
+        if (!file || file.size > 1500000) throw Error("Choose an audio file up to 1.5 MB.");
+        const data = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result.split(",")[1]);
+          reader.onerror = () => reject(Error("Could not read this file."));
+          reader.readAsDataURL(file);
+        });
+        if (epoch === this.epoch) await this.call("upload", { cue: id, data });
+      } else if (action === "dj_listen") this.play(await this.call("listen", { cue: id, take: choice }));
+      else if (action === "dj_approve" || (action === "dj_discard" && confirm("Delete this unused take?"))) {
+        await this.call(action.slice(3), { cue: id, take: choice });
+      }
+    } catch (err) {
+      if (epoch === this.epoch) {
+        this.review = null;
+        this.message = "";
+        p.error(err.message || "Reopen the studio and check saved takes.");
+      }
+    } finally {
+      if (epoch === this.epoch) {
+        this.working = false;
+        p.render();
+      }
+    }
+  }
+  entries() {
+    return Object.entries(this.sheet.cards).filter(([, card]) =>
+      this.sheet.profile.mode === "radio" || card.group !== "Free-play link");
+  }
+  matches(take, card) { return take.text === card.text && take.brief === card.suggested; }
+  missing() {
+    return this.entries().filter(([, c]) => !c.takes.some(t => this.matches(t, c))).map(([id]) => id);
+  }
+  cue(id, c) {
+    const param = `data-id="${id}"`;
+    const status = c.review ? "Review changes" : c.approved && c.approved !== c.published ?
+      "Approved" : c.published ? "Published" : c.takes.length ? "Review takes" : "Missing";
+    return `<details class="cue" id="cue-${id}"><summary>${escapeText(c.label)} · ${status}</summary>
+      <p class="space">${escapeText(c.text)}</p>
+      <div class="row space">${button("dj_script", "Edit words", "", param)}
+      ${button("dj_review", c.takes.length ? "Retake" : "Record", "", param)}</div>
+      ${c.takes.map((t, i) => {
+        const attr = `${param} data-choice="${t.id}"`;
+        const keep = c.approved === t.id || c.published === t.id;
+        return `<div class="take space ${c.published === t.id ? "published" : ""}">
+          <p>Take ${i + 1} · ${escapeText(t.label)}${c.approved === t.id ? " · Approved" : ""}
+          ${c.published === t.id ? " · Published" : ""}</p>
+          ${this.matches(t, c) ? "" : `<small>Previous script · ${escapeText(t.text)}</small>`}
+          <div class="row space">${button("dj_listen", "Listen", "", attr)}
+          ${this.matches(t, c) && c.approved !== t.id ? button("dj_approve", "Approve", "", attr) : ""}
+          ${keep ? "" : button("dj_discard", "Discard", "danger", attr)}</div></div>`;
+      }).join("")}
+      <label>Private MP3, WAV or Ogg · up to 1.5 MB<input type="file" id="file-${id}" accept="audio/mpeg,audio/wav,audio/ogg"></label>
+      ${button("dj_upload", "Upload take", "space", param)}</details>`;
+  }
+  studio() {
+    const c = this.sheet.profile, p = this.panel, info = this.info;
+    const plan = p.state.plans[this.plan];
+    const select = (key, label, options) => `<label>${label}<select data-dj="${key}">
+      ${Object.entries(options).map(([value, title]) => `<option value="${escapeText(value)}"
+        ${c[key] === value ? "selected" : ""}>${escapeText(title)}</option>`).join("")}</select></label>`;
+    const input = (key, label, limit = 400) => `<label>${label}<input data-dj="${key}"
+      maxlength="${limit}" value="${escapeText(c[key])}"></label>`;
+    const entities = (domain, value) => Object.fromEntries([...new Set([value, ...Object.keys(p.ha.states || {})])]
+      .filter(id => id.startsWith(domain + ".")).map(id => [id, id]));
+    const entries = this.entries(), missing = this.missing();
+    const pending = Object.values(this.sheet.cards).filter(card => card.approved && card.approved !== card.published);
+    const header = `<section class="hero"><div class="eyebrow">Private DJ studio</div>
+      <h1>${escapeText(plan?.name || "Party")}</h1>
+      ${button("dj_exit", "Back to parties", "space")}
+      ${button("dj_silence", "Stop preview", "space")}</section>`;
+    if (this.working) return `<section role="status"><p>${escapeText(this.message)}</p>
+      ${button("dj_pause", "Pause after this take", "space")}</section>`;
+    if (this.review) {
+      const specs = Object.values(this.review);
+      return `<div class="studio">${header}<section><h2>Review ${specs.length} provider requests</h2>
+        <p class="space">These words and settings go to your TTS provider. Cloud charges may apply.</p>
+        <p class="hint space" style="white-space:pre-wrap">${escapeText(this.describe(specs[0]))}</p>
+        ${specs.map(s => `<p class="list">${escapeText(s.text)}</p>`).join("")}
+        <div class="row space">${button("dj_back", "Cancel")}
+        ${button("dj_record", `Generate ${specs.length}`, "primary")}</div></section></div>`;
+    }
+    return `<div class="studio">${header}<p role="status">${escapeText(this.message)}</p>
+      <section class="space">
+      ${select("mode", "Presenter", { off: "No DJ", announcements: "Announcements only", radio: "Radio show" })}
+      ${c.mode === "off" ? "" : `
+        ${input("show", "Show name", 64)}${input("presenter", "Presenter name (optional)", 64)}
+        ${select("personality", "Personality", { warm: "Warm radio host", dry: "Deadpan quizmaster", late: "Late-night banter" })}
+        ${c.mode === "radio" ? select("chatter", "Chatter", { essentials: "Just the essentials", normal: "Normal", lively: "Lively" }) : ""}
+        <details id="provider" ${!c.engine ? "open" : ""}><summary>Advanced · provider & timing</summary>
+        ${select("engine", "Home Assistant TTS", { "": "Uploads only", ...entities("tts", c.engine) })}
+        ${select("source", "Wait for track changes on", { "": "No player · use gaps", ...entities("media_player", c.source) })}
+        ${input("style", "Delivery directions")}${input("pronunciation", "Pronunciation guidance")}
+        <p class="hint">Only sent with supported style options.</p></details>
+        ${info ? `${select("language", "Voice language", { "": `Default · ${info.language}`,
+          ...Object.fromEntries(info.languages.map(k => [k, k])) })}
+          ${!info.voice ? "" : Object.keys(info.voices).length ? select("voice", "Voice", { "": "Default", ...info.voices }) : input("voice", "Voice ID")}
+          ${!info.style ? "<p class='hint'>This provider has no style option.</p>" : ""}
+          ${button("dj_sample", "Audition here", "space")}` : ""}
+        <details id="brief" class="guest"><summary>Show notes & quiet activities</summary>
+          ${input("rules", "House rules · private review notes")}${input("avoid", "Topics to avoid · private review notes")}
+          ${c.mode !== "radio" ? "" : input("joke", "Running joke · spoken setup") + input("callback", "Spoken callback")}
+          ${plan?.activities.map(a => `<label class="consent"><input type="checkbox" data-dj="quiet"
+            value="${a.id}" ${c.quiet.includes(a.id) ? "checked" : ""}>Quiet · ${escapeText(a.name)}</label>`).join("")}
+        </details>`}
+      ${button("dj_profile", "Save presenter", "primary space")}</section>
+      ${c.mode === "off" ? "" : `<section><h2>Running order</h2>
+        <p class="hint">${entries.filter(([, v]) => v.published).length} of ${entries.length} published · Listen privately before approval.</p>
+        ${c.rules ? `<p>House rules · ${escapeText(c.rules)}</p>` : ""}
+        ${c.avoid ? `<p>Avoid · ${escapeText(c.avoid)}</p>` : ""}
+        <div class="row space">${button("dj_review", `Prepare missing (${missing.length})`, "primary", missing.length ? "" : "disabled")}
+        ${button("dj_publish", `Publish approved (${pending.length})`, "", pending.length ? "" : "disabled")}</div>
+        ${entries.map(([id, card], index) => (entries[index - 1]?.[1].group !== card.group ?
+          `<h3 class="space">${escapeText(card.group)}</h3>` : "") + this.cue(id, card)).join("")}
+      </section>`}</div>`;
   }
 }
 

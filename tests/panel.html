@@ -24,7 +24,7 @@ async function run(width) {
     const control = get(`button[data-action="${action}"]${more}`);
     check(control && !control.disabled, `missing ${action}`);
     control.click();
-    await Promise.resolve();
+    for (let i = 0; i < 30; i++) await Promise.resolve();
     check(!get("#error").textContent, get("#error").textContent);
     fits();
   };
@@ -35,11 +35,30 @@ async function run(width) {
   };
   const row = i => `.editRow[data-section=activities][data-index="${i}"]`;
   let push, last;
+  const plays = [], recordings = [];
+  window.Audio = class {
+    constructor(url) { this.src = url; }
+    async play() { plays.push(this); }
+    pause() { this.paused = true; }
+    removeAttribute() {}
+  };
+  const sheet = {
+    profile: { mode: "radio", show: "Example FM", presenter: "Test", chatter: "normal",
+      personality: "warm", voice: "", language: "", engine: "tts.example", style: "Calm",
+      pronunciation: "", rules: "", avoid: "", joke: "", callback: "", source: "", quiet: [] },
+    cards: Object.fromEntries(["opening", "game-game1"].map((id, i) => [id, {
+      group: i ? "Handover" : "Opening", label: i ? "Cake" : "Show <b>title</b>",
+      suggested: i ? "Cake!" : "Hello!", text: i ? "Cake!" : "Hello!", takes: [],
+    }])),
+  };
+  const clip = { mime: "audio/ogg", data: "T2dnUw==" };
+  const spec = text => ({ text, engine: "tts.example", language: "en", options: { style: "Calm" } });
   const state = { plans: {}, revision: 0, live: null, now: 1000, admin: true, hosts: {} };
   const name = 'Garden <b>party</b> & "friends"';
   window.confirm = () => true;
   window.prompt = () => "Next weekend";
   panel.hass = {
+    states: { "tts.example": {} },
     config: { time_zone: "Europe/London" },
     connection: {
       async subscribeMessage(callback, msg) {
@@ -50,6 +69,32 @@ async function run(width) {
       },
     },
     async callWS({type, command}) {
+      if (type === "ha_party/studio") {
+        check(command.plan === "sample" && command.revision === state.revision, "studio revision");
+        const card = sheet.cards[command.cue];
+        switch (command.op) {
+          case "open": return structuredClone({ sheet, revision: state.revision });
+          case "provider": return { language: "en", languages: ["en"], voice: true,
+            voices: { first: "First", second: "Second" }, style: true };
+          case "profile": sheet.profile = structuredClone(command.profile); break;
+          case "quote": return spec(command.text || "Sample");
+          case "audition": check(command.reviewed.text, "reviewed audition"); return { ...clip, preview: "preview" };
+          case "listen": return clip;
+          case "review": return Object.fromEntries(command.cues.map(k => [k, spec(sheet.cards[k].text)]));
+          case "record":
+            check(command.reviewed.text === card.text, "reviewed words");
+            recordings.push(command.cue);
+            card.takes.push({ id: `t${recordings.length}`, text: card.text, brief: card.suggested, label: "Test" });
+            if (recordings.length === 1) get("[data-action=dj_pause]").click();
+            break;
+          case "approve": card.approved = command.take; break;
+          case "publish": sheet.cards.opening.published = sheet.cards.opening.approved; break;
+          default: throw Error(`Unknown studio operation ${command.op}`);
+        }
+        state.revision++;
+        push();
+        return structuredClone({ sheet, revision: state.revision });
+      }
       if (type === "ha_party/directory") {
         return [{ id: "host", name: "Second host", targets: { phone: "mobile_app_test" } }];
       }
@@ -75,6 +120,16 @@ async function run(width) {
           activities, status: Object.fromEntries(activities.map(a => [a.id, a.priority])),
           moments: state.plans.sample.moments.map(m => ({...m, status: "pending"})),
         };
+      } else if (command.op === "dj_claim") {
+        check(command.item === "item1" && command.session === "run1", "exclusive playback claim");
+        Object.assign(state.live.radio, { speaking: command.item, next: null, ready: false });
+        state.revision++;
+        push();
+        return structuredClone({ ...state, clip });
+      } else if (command.op === "dj_mode") {
+        Object.assign(state.live.radio, { mode: command.mode, speaking: null });
+      } else if (command.op === "dj_say") {
+        check(command.preview === "preview", "one-off preview identity");
       } else if (command.op === "check_in") {
         check(command.ids.join(",") === "g0,g1", "household together");
         for (const id of command.ids) state.live.guests[id].status = "here";
@@ -245,6 +300,57 @@ async function run(width) {
   check(get(".tile.done") && !get(".timer"), "finish");
   await click("end");
   check(get("h3").textContent === name, "reusable party");
+  await click("dj_open");
+  check(get(".studio") && !get(".cue summary b"), "private escaped studio");
+  get("#provider").open = true;
+  get("#brief").open = true;
+  fits();
+  input("[data-dj=voice]", "second");
+  get("[data-dj=voice]").dispatchEvent(new Event("change", { bubbles: true }));
+  await click("dj_sample");
+  check(plays.length === 1 && !recordings.length, "audition without creating take");
+  await click("dj_silence");
+  check(plays[0].paused, "stop preview");
+  await click("dj_profile");
+  check(sheet.profile.voice === "second", "saved voice selection");
+  await click("dj_review", ":not([data-id])");
+  check(get(".studio").textContent.includes("Cake!") && !recordings.length, "first review");
+  await click("dj_record");
+  check(recordings.join() === "opening", "pause after current take");
+  await click("dj_exit");
+  await click("dj_open");
+  await click("dj_review", ":not([data-id])");
+  check(!get(".studio").textContent.includes("Hello!"), "resume without completed take");
+  await click("dj_record");
+  check(recordings.join() === "opening,game-game1", "resume only missing");
+  get("#cue-opening").open = true;
+  await click("dj_review", '[data-id="opening"]');
+  await click("dj_record");
+  get("#cue-opening").open = true;
+  await click("dj_listen", '[data-choice="t1"]');
+  await click("dj_listen", '[data-choice="t3"]');
+  check(plays.length === 3 && plays[1].paused, "private comparison without overlap");
+  await click("dj_approve", '[data-choice="t3"]');
+  await click("dj_publish");
+  check(get("#cue-opening .published").textContent.includes("Take 2"), "only selected take published");
+  await click("dj_exit");
+  await click("start");
+  state.live.radio = { show: "Example", links: true, mode: "on", ready: true,
+    next: { id: "item1", label: "Opening" }, speaking: null };
+  push();
+  check(plays.length === 3, "no autoplay before opt in");
+  await click("dj_output");
+  check(plays.length === 4 && last.op === "dj_claim" && !panel.state.clip, "private playback claim");
+  await click("dj_mode", '[data-choice="quiet"]');
+  check(plays[3].paused && state.live.radio.mode === "quiet", "quiet stops audio");
+  await click("dj_mode", '[data-choice="essentials"]');
+  get("#dj-controls").open = true;
+  await click("dj_say");
+  check(plays.length === 5 && last.op === "dj_mode", "one-off preview first");
+  plays[4].onended();
+  check(last.op === "dj_say", "explicit on-air send after preview");
+  fits();
+  await click("end");
 }
 const result = document.querySelector("#result");
 run(320).then(() => run(1000)).then(() => {

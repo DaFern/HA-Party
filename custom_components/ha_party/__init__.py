@@ -26,6 +26,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from . import radio, studio
 from .const import DOMAIN, PANEL, TITLE
 from .director import (
     GUEST_OPS,
@@ -51,11 +52,13 @@ def _store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
 class Host:
     """Own one workspace, one lock and at most one scheduled wakeup."""
 
-    def __init__(self, hass: HomeAssistant, store: Store, state: dict) -> None:
+    def __init__(self, hass: HomeAssistant, store: Store, state: dict, entry_id: str) -> None:
         self.hass = hass
         self.store = store
         self.state = state
         self.lock = asyncio.Lock()
+        self.recordings = studio.Recordings(hass, entry_id)
+        self.oneoff = None
         self.cancel = None
         self.closed = False
         self.phones = Phones(self)
@@ -97,6 +100,7 @@ class Host:
         if user.is_admin:
             view.update({k: live[k] for k in ("plan", "activities", "status", "pace", "moments")})
             view["undo"] = bool(live.get("undo"))
+            view["radio"] = radio.view(self.state, stamp)
         return result
 
     @callback
@@ -112,16 +116,30 @@ class Host:
         if not live:
             return
         sources = {g["source"] for g in live["guests"].values() if g["source"]}
+        sheet = radio.studio_for(self.state)
+        player = sheet and sheet["profile"]["source"]
+        if player:
+            sources.add(player)
 
         @callback
         def changed(event):
             old, new = event.data["old_state"], event.data["new_state"]
+            if event.data["entity_id"] == player:
+                if radio.boundary(old, new):
+                    self.hass.async_create_task(self.track_changed(session))
+                return
             if (old and new and old.state not in ("on", "home", "unknown", "unavailable")
                     and new.state in ("on", "home")):
                 self.hass.async_create_task(self.suggest(session, new.entity_id))
 
         if sources:
             self.stop_presence = async_track_state_change_event(self.hass, list(sources), changed)
+
+    async def track_changed(self, session):
+        try:
+            await self.apply({"op": "dj_boundary", "session": session})
+        except Conflict:
+            pass
 
     async def suggest(self, session, source):
         try:
@@ -135,6 +153,9 @@ class Host:
             self.cancel()
             self.cancel = None
         stamp = next_wake(self.state)
+        times = radio.deadlines(self.state)
+        if times:
+            stamp = min(times + ([stamp] if stamp is not None else []))
         if stamp is not None and not self.closed:
             if retry:
                 stamp = int(dt_util.now().timestamp()) + 15
@@ -150,7 +171,20 @@ class Host:
             _LOGGER.exception("Unable to process a party timer")
             self.schedule(retry=True)
 
-    async def apply(self, command: dict | None, *, user=None, phone=None) -> None:
+    async def commit(self, candidate, events):
+        """Publish only a verified save, then retire unreferenced audio."""
+        await self.store.async_save(candidate)
+        if await self.store.async_load() != candidate:
+            raise OSError("Could not verify party state")
+        previous, self.state = self.state, candidate
+        async_dispatcher_send(self.hass, SIGNAL)
+        for event in events:
+            self.hass.bus.async_fire(f"{DOMAIN}_event", event)
+        self.phones.changed(previous)
+        if previous.get("studios") != candidate.get("studios"):
+            await self.recordings.remove(studio.assets(previous) - studio.assets(candidate))
+
+    async def apply(self, command: dict | None, *, user=None, phone=None):
         if command and command.get("op") == "test_host":
             if self.closed or not user or not user.is_admin or not user.is_active:
                 raise PermissionError
@@ -160,8 +194,9 @@ class Host:
             if self.closed:
                 raise Conflict("HA Party is offline.")
             op = command.get("op") if command else None
+            clip = None
             if user is not None:
-                if (not self.allowed(user) or op == "suggest"
+                if (not self.allowed(user) or op in ("suggest", "dj_boundary")
                         or (not user.is_admin and op not in (*GUEST_OPS, "answer"))):
                     raise PermissionError
                 if phone is not None and (
@@ -169,7 +204,29 @@ class Host:
                     or (user.id, phone["target"]) not in destinations(self.hass)
                 ):
                     raise PermissionError
-            if op == "set_host":
+            now = dt_util.now()
+            stamp = int(now.timestamp())
+            if op in radio.LIVE_OPS:
+                candidate, events = transition(self.state, None, now)
+                radio.update(self.state, candidate, events, stamp)
+                radio.command(candidate, command, stamp)
+                if op == "dj_say":
+                    key = command.get("preview")
+                    preview = self.recordings.previews.get(key) if isinstance(key, str) else None
+                    if not preview or preview[:2] != (user.id, command["session"]):
+                        raise Conflict("Preview this message again.")
+                    self.oneoff = preview[2]
+                    del self.recordings.previews[key]
+                if op == "dj_claim":
+                    item = candidate["live"]["radio"]["speaking"]
+                    try:
+                        clip = (self.oneoff if item["cue"] == "oneoff"
+                                else await self.recordings.read(item["take"]))
+                    except (ValueError, OSError):
+                        clip = None
+                    if not clip:
+                        radio.command(candidate, {**command, "op": "dj_done", "failed": True}, stamp)
+            elif op == "set_host":
                 if command.get("revision") != self.state["revision"]:
                     raise Conflict("Hosts changed. Review the latest list.")
                 candidate, events = deepcopy(self.state), []
@@ -180,19 +237,29 @@ class Host:
                     if not self.state["live"]:
                         return
                     command = {**command, "revision": self.state["revision"]}
-                candidate, events = transition(self.state, command, dt_util.now())
+                if op in ("save", "delete", "start") and self.recordings.lock.locked():
+                    raise Conflict("Wait for the current recording to finish.")
+                candidate, events = transition(self.state, command, now)
+                if op in ("save", "delete", "save_as"):
+                    studio.sync_plans(self.state, candidate, command)
+            if op not in radio.LIVE_OPS:
+                radio.update(self.state, candidate, events, stamp)
+            if sheet := radio.studio_for(candidate):
+                source = sheet["profile"]["source"]
+                queue = candidate["live"]["radio"]["queue"]
+                if source and queue and self.hass.states.is_state(source, "idle"):
+                    queue[0]["direct"] = True
             if candidate != self.state:
-                await self.store.async_save(candidate)
-                # Core can log some I/O errors without raising them.
-                if await self.store.async_load() != candidate:
-                    raise OSError("Could not verify party state")
-                previous, self.state = self.state, candidate
-                async_dispatcher_send(self.hass, SIGNAL)
-                for event in events:
-                    self.hass.bus.async_fire(f"{DOMAIN}_event", event)
-                self.phones.changed(previous)
+                candidate["revision"] = self.state["revision"] + 1
+                await self.commit(candidate, events)
+                if not candidate["live"]:
+                    self.recordings.previews.clear()
+                if not any(i["cue"] == "oneoff" for i in
+                           (candidate["live"] or {}).get("radio", {}).get("queue", [])):
+                    self.oneoff = None
             self.watch_presence()
             self.schedule()
+            return clip
 
     async def close(self) -> None:
         async with self.lock:
@@ -252,7 +319,7 @@ async def handle_command(hass, connection, msg):
         connection.send_error(msg["id"], "unavailable", "HA Party is offline.")
         return
     try:
-        await host.apply(msg["command"], user=connection.user)
+        clip = await host.apply(msg["command"], user=connection.user)
     except PermissionError:
         connection.send_error(msg["id"], "unauthorized", "Host access required.")
     except Conflict as err:
@@ -262,7 +329,34 @@ async def handle_command(hass, connection, msg):
     except OSError:
         connection.send_error(msg["id"], "save_failed", "Unable to verify the save.")
     else:
-        connection.send_result(msg["id"], host.snapshot(connection.user))
+        result = host.snapshot(connection.user)
+        if clip and result and result["admin"]:
+            result["clip"] = clip
+        connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({
+    "type": f"{DOMAIN}/studio",
+    probatio.Required("command"): dict,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_studio(hass, connection, msg):
+    if not (host := hass.data.get(DOMAIN)):
+        connection.send_error(msg["id"], "unavailable", "HA Party is offline.")
+        return
+    try:
+        result = await studio.handle(host, connection.user, msg["command"])
+    except PermissionError:
+        connection.send_error(msg["id"], "unauthorized", "Administrator access required.")
+    except Conflict as err:
+        connection.send_error(msg["id"], "conflict", str(err))
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+    except OSError:
+        connection.send_error(msg["id"], "save_failed", "Unable to verify the recording or save.")
+    else:
+        connection.send_result(msg["id"], result)
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -270,7 +364,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     await hass.http.async_register_static_paths([
         StaticPathConfig(MODULE, str(Path(__file__).with_name("panel.js")), False)
     ])
-    for handler in (subscribe, handle_command, host_directory):
+    for handler in (subscribe, handle_command, host_directory, handle_studio):
         websocket_api.async_register_command(hass, handler)
     return True
 
@@ -281,7 +375,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
     store = _store(hass, entry)
     state = await store.async_load()
-    host = Host(hass, store, empty_state() if state is None else state)
+    host = Host(hass, store, empty_state() if state is None else state, entry.entry_id)
     await panel_custom.async_register_panel(
         hass, frontend_url_path=PANEL, webcomponent_name="ha-party-panel",
         sidebar_title=TITLE, sidebar_icon="mdi:party-popper",
@@ -308,4 +402,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove the workspace only when the user deletes its config entry."""
-    await _store(hass, entry).async_remove()
+    store = _store(hass, entry)
+    state = await store.async_load()
+    await studio.Recordings(hass, entry.entry_id).remove(studio.assets(state or {}))
+    await store.async_remove()

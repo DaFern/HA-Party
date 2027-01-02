@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import unittest
+from base64 import b64encode
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from tempfile import TemporaryDirectory
@@ -319,3 +320,273 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertIsNone(self.host.state["live"])
         self.assertEqual([e["kind"] for e in self.events], ["party_started", "party_ended"])
+
+    async def studio(self, op, **fields):
+        return await party.studio.handle(self.host, self.admin, {
+            "op": op, "revision": self.host.state["revision"], "plan": self.plan, **fields,
+        })
+
+    async def prepare_studio(self, *, source="", quiet=False):
+        self.admin = SimpleNamespace(id="one", is_admin=True, is_active=True)
+        self.users = {"one": self.admin}
+        self.now = datetime.now(UTC).replace(microsecond=0)
+        self.enterContext(patch.object(party.dt_util, "now", side_effect=lambda: self.now))
+        self.plan = await self.create()
+        plan = self.host.state["plans"][self.plan]
+        self.game = plan["activities"][0]["id"]
+        await self.command("save", id=self.plan, **{**plan, "guests": [
+            {"name": "Guest A", "note": "hidden", "source": "person.example", "on_air": True},
+            {"name": "Guest B", "line": "unshared"},
+        ], "moments": [{"name": "Toast", "time": (self.now + timedelta(minutes=3)).strftime("%H:%M")}]})
+        self.guest = self.host.state["plans"][self.plan]["guests"][0]["id"]
+        self.config = dict(party.studio.DEFAULT, mode="radio", presenter="Alex", engine="tts.test",
+                           style="Slowly", voice="V1", rules="not for export", avoid="private topic",
+                           joke="Setup", callback="Punchline", source=source,
+                           quiet=[self.game] if quiet else [])
+        self.stores = {}
+        self.enterContext(patch.object(party.studio.Recordings, "store",
+                                       side_effect=lambda k: self.stores.setdefault(k, MemoryStore())))
+        self.calls = []
+
+        async def synth(req):
+            words = "".join([part async for part in req.message_gen])
+            self.calls.append((words, req.options))
+
+            async def chunks():
+                yield b"OggS"
+                yield b"test"
+
+            return SimpleNamespace(data_gen=chunks())
+
+        self.hass.states.async_set("tts.test", "unknown")
+        self.engine = SimpleNamespace(default_language="en", supported_languages=["en"],
+                                      supported_options=["voice", "style"], default_options={},
+                                      async_get_supported_voices=lambda _: [party.studio.tts.Voice("V1", "First")],
+                                      async_stream_tts_audio=synth)
+        self.enterContext(patch.object(party.studio.tts, "get_engine_instance", return_value=self.engine))
+        return (await self.studio("profile", profile=self.config))["sheet"]["cards"]
+
+    async def publish(self, *cues):
+        for cue in cues:
+            result = await self.studio("upload", cue=cue, data=b64encode(b"OggSdemo").decode())
+            take = result["sheet"]["cards"][cue]["takes"][-1]["id"]
+            await self.studio("approve", cue=cue, take=take)
+        await self.studio("publish")
+
+    async def start_show(self):
+        await self.command("start", id=self.plan)
+        self.session = self.host.state["live"]["session"]
+
+    async def dj(self, op, **fields):
+        return await self.host.apply({"op": "dj_" + op, "session": self.session, **fields},
+                                     user=self.admin)
+
+    @property
+    def radio(self):
+        return self.host.state["live"]["radio"]
+
+    async def test_private_audition_and_engine_options(self):
+        cards = await self.prepare_studio()
+        self.assertNotIn("Guest B", str(cards))
+        self.assertNotIn("hidden", str(cards))
+        self.assertNotIn("person.example", str(cards))
+        spec = await self.studio("quote")
+        self.assertFalse(self.calls)
+        self.assertNotIn("not for export", str(spec))
+        self.assertNotIn("private topic", str(spec))
+        self.assertIn("Slowly", spec["options"]["style"])
+        await self.studio("audition", reviewed=spec)
+        self.assertEqual(self.calls, [(party.studio.SAMPLE, spec["options"])])
+        self.assertFalse(self.events)
+        self.assertFalse(self.stores)
+        self.engine.supported_options = ["voice"]
+        with self.assertRaises(party.Conflict):
+            await self.studio("audition", reviewed=spec)
+        spec = await self.studio("quote")
+        await self.studio("audition", reviewed=spec)
+        self.assertEqual(self.calls[-1], (party.studio.SAMPLE, {"voice": "V1"}))
+        handler, _ = self.hass.data["websocket_api"]["ha_party/studio"]
+        with self.assertRaises(Unauthorized):
+            handler(self.hass, Mock(user=Mock(is_admin=False)), {"id": 1, "command": {"op": "open"}})
+        self.assertNotIn("Slowly", str(self.host.snapshot(self.admin)))
+        with self.assertRaises(ValueError):
+            await self.studio("upload", cue="opening", data="!!")
+        with self.assertRaises(ValueError):
+            await self.studio("upload", cue="opening", data=b64encode(b"<html>").decode())
+
+    async def test_interrupted_generation_concurrent_approval_and_failed_retake(self):
+        await self.prepare_studio()
+        review = await self.studio("review", cues=["opening", "welcome"])
+        with self.assertRaises(party.Conflict):
+            await self.studio("record", cue="opening", reviewed=review["welcome"])
+        revision = self.host.state["revision"]
+        results = await asyncio.gather(*[
+            self.studio("record", cue="opening", reviewed=review["opening"], revision=revision)
+            for _ in range(2)
+        ], return_exceptions=True)
+        self.assertEqual(sum(isinstance(r, party.Conflict) for r in results), 1)
+        self.assertEqual(len(self.calls), 1)
+        await party.async_unload_entry(self.hass, self.entry)
+        await party.async_setup_entry(self.hass, self.entry)
+        self.host = self.hass.data["ha_party"]
+        cards = (await self.studio("open"))["sheet"]["cards"]
+        self.assertFalse(cards["welcome"]["takes"])
+        take = cards["opening"]["takes"][0]["id"]
+        self.assertEqual((await self.studio("listen", cue="opening", take=take))["mime"], "audio/ogg")
+        with self.assertRaises(ValueError):
+            await self.studio("listen", cue="welcome", take=take)
+        await self.studio("record", cue="welcome", reviewed=review["welcome"])
+        rev = self.host.state["revision"]
+        await self.studio("approve", cue="opening", take=take)
+        with self.assertRaises(party.Conflict):
+            await self.studio("publish", revision=rev)
+        await self.studio("publish")
+        self.engine.async_stream_tts_audio = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(ValueError):
+            await self.studio("record", cue="opening", reviewed=review["opening"])
+        cards = (await self.studio("open"))["sheet"]["cards"]
+        self.assertEqual(cards["opening"]["published"], take)
+        self.assertIsNone(cards["welcome"]["published"])
+        await self.command("delete", id=self.plan)
+        self.assertTrue(all(store.state is None for store in self.stores.values()))
+
+    async def test_cue_scope_after_rename_duplicate_and_consent_withdrawal(self):
+        await self.prepare_studio()
+        guest, game = "guest-" + self.guest, "game-" + self.game
+        await self.publish("opening", game, guest)
+        plan = deepcopy(self.host.state["plans"][self.plan])
+        plan["activities"][0]["name"] = "Dancing"
+        plan["guests"][0]["on_air"] = False
+        await self.command("save", id=self.plan, **plan)
+        cards = (await self.studio("open"))["sheet"]["cards"]
+        self.assertNotIn(guest, cards)
+        self.assertTrue(cards[game]["review"])
+        self.assertFalse(cards[game]["published"])
+        self.assertTrue(cards["opening"]["published"])
+        with self.assertRaises(ValueError):
+            await self.studio("approve", cue=game, take=cards[game]["takes"][0]["id"])
+        plan["name"] = "Another"
+        plan["activities"][0].pop("id")
+        await self.command("save", copy_from=self.plan, **plan)
+        copy = next(k for k in self.host.state["plans"] if k != self.plan)
+        sheet = (await self.studio("open", plan=copy))["sheet"]
+        self.assertEqual(sheet["profile"]["presenter"], "Alex")
+        self.assertFalse(sheet["cards"]["opening"]["takes"])
+        self.assertNotIn(game, sheet["cards"])
+
+    async def test_offline_playout_exclusive_claim_quiet_and_renamed_lineup(self):
+        await self.prepare_studio()
+        await self.publish("opening", "tie", "game-" + self.game)
+        self.hass.states.async_set("tts.test", "unavailable")
+        await self.start_show()
+        item = self.radio["queue"][0]["id"]
+        replies = await asyncio.gather(self.dj("claim", item=item), self.dj("claim", item=item),
+                                       return_exceptions=True)
+        self.assertEqual(sum(isinstance(r, party.Conflict) for r in replies), 1)
+        self.assertEqual(sum(isinstance(r, dict) and r["mime"] == "audio/ogg" for r in replies), 1)
+        self.assertNotIn("data", self.host.snapshot(self.admin)["live"]["radio"])
+        await self.dj("done", item=item)
+        await self.command("edit_tonight", session=self.session, activities=[
+            {**self.host.state["live"]["activities"][0], "name": "Changed"}])
+        await self.command("play", activity_id=self.game)
+        self.assertFalse(self.radio["queue"])
+        self.assertIn("changed", self.radio["notice"])
+        await self.dj("tie")
+        tie = self.radio["queue"][0]["id"]
+        with self.assertRaises(party.Conflict):
+            await self.dj("claim", item=tie)
+        await self.advance(3)
+        await self.dj("claim", item=tie)
+        await self.dj("mode", mode="quiet")
+        self.assertIsNone(self.radio["speaking"])
+        await self.command("finish")
+        await self.dj("mode", mode="on")
+        self.assertFalse(self.radio["queue"])
+        self.assertFalse(self.calls)
+
+    async def test_quiet_welcome_departure_and_scheduled_moment(self):
+        cards = await self.prepare_studio(quiet=True)
+        moment = next(k for k in cards if k.startswith("moment-"))
+        await self.publish("guest-" + self.guest, moment)
+        await self.start_show()
+        await self.command("play", activity_id=self.game)
+        await self.command("check_in", session=self.session, ids=[self.guest])
+        prompt, = self.host.state["live"]["prompts"]
+        await self.command("answer", session=self.session, activity=self.game, prompt=prompt, choice="now")
+        self.assertFalse(self.host.snapshot(self.admin)["live"]["radio"]["ready"])
+        await self.command("finish")
+        self.assertTrue(self.host.snapshot(self.admin)["live"]["radio"]["ready"])
+        item = self.radio["queue"][0]["id"]
+        await self.command("leave", session=self.session, ids=[self.guest])
+        with self.assertRaises(party.Conflict):
+            await self.dj("claim", item=item)
+        await self.advance(180)
+        self.assertEqual(self.radio["queue"][0]["cue"], moment)
+        await self.advance(61)
+        self.assertFalse(self.radio["queue"])
+        for private in ("hidden", "person.example", "Slowly", "private topic", "take"):
+            self.assertNotIn(private, str(self.events))
+
+    async def test_track_boundaries_callback_and_restart(self):
+        await self.prepare_studio(source="media_player.example")
+        await self.publish("opening", "joke", "callback")
+
+        def track(title):
+            self.hass.states.async_set("media_player.example", "playing", {"media_title": title})
+
+        track("First")
+        await self.start_show()
+        await self.advance(90)
+        self.assertEqual(self.radio["queue"][0]["cue"], "opening")
+        self.assertFalse(self.host.snapshot(self.admin)["live"]["radio"]["ready"])
+        track("Second")
+        await self.hass.async_block_till_done()
+        self.assertTrue(self.host.snapshot(self.admin)["live"]["radio"]["ready"])
+        for expected in ("opening", "joke"):
+            self.assertEqual(self.radio["queue"][0]["cue"], expected)
+            item = self.radio["queue"][0]["id"]
+            await self.dj("claim", item=item)
+            await self.dj("done", item=item)
+            if expected == "opening":
+                await self.advance(241)
+                track("Third")
+                await self.hass.async_block_till_done()
+        await party.async_unload_entry(self.hass, self.entry)
+        await party.async_setup_entry(self.hass, self.entry)
+        self.host = self.hass.data["ha_party"]
+        await self.advance(241)
+        track("Fourth")
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.radio["queue"][0]["cue"], "callback")
+        await self.dj("mode", mode="essentials")
+        self.assertFalse(self.radio["queue"])
+
+    async def test_skipped_setup_never_triggers_callback(self):
+        await self.prepare_studio()
+        await self.publish("joke", "callback", "link")
+        await self.start_show()
+        await self.dj("next")
+        self.assertEqual(self.radio["queue"][0]["cue"], "joke")
+        await self.dj("skip", item=self.radio["queue"][0]["id"])
+        await self.dj("next")
+        self.assertEqual(self.radio["queue"][0]["cue"], "link")
+
+    async def test_oneoff_preview_bound_to_session_and_account(self):
+        await self.prepare_studio()
+        await self.start_show()
+        params = {"text": "Surprise!", "session": self.session}
+        spec = await self.studio("quote", **params)
+        preview = await self.studio("audition", reviewed=spec, **params)
+        other = SimpleNamespace(id="other", is_admin=True, is_active=True)
+        with self.assertRaises(party.Conflict):
+            await self.host.apply({"op": "dj_say", "preview": preview["preview"],
+                                   "session": self.session}, user=other)
+        await self.dj("say", preview=preview["preview"])
+        clip = await self.dj("claim", item=self.radio["queue"][0]["id"])
+        self.assertEqual(clip["data"], preview["data"])
+        await self.advance(56)
+        self.assertIsNone(self.radio["speaking"])
+        with self.assertRaises(party.Conflict):
+            await self.dj("say", preview=preview["preview"])
+        self.assertNotIn("Surprise!", str(self.store.state))
+        self.assertEqual(len(self.calls), 1)
