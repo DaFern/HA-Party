@@ -26,7 +26,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import audio, games, library, music, radio, studio
+from . import audio, games, library, music, programmes, radio, rooms, studio
 from .const import DOMAIN, PANEL, TITLE
 from .director import (
     GUEST_OPS,
@@ -63,6 +63,8 @@ class Host:
         self.cancel = None
         self.closed = False
         self.music = music.Music(self, lambda: async_dispatcher_send(hass, SIGNAL))
+        self.rooms = rooms.Rooms(self, lambda: async_dispatcher_send(hass, SIGNAL))
+        self.recovering = bool(state["live"])
         self.phones = Phones(self)
         self.stop_phone = hass.bus.async_listen("mobile_app_notification_action", self.phones.respond)
         self.stop_presence = None
@@ -82,6 +84,8 @@ class Host:
                   "plans": {}, "live": None, "admin": user.is_admin}
         if user.is_admin:
             result["plans"] = self.state["plans"]
+            result["rooms"] = self.state.get("rooms", {"devices": {}, "looks": {}})
+            result["effects"] = self.rooms.view()
             result["packs"] = library.catalogue(self.state)
             result["hosts"] = {
                 uid: {"mode": host["mode"], "target": host["target"]}
@@ -100,6 +104,9 @@ class Host:
             "queued": live["queued"], "undo_guest": bool(live.get("undo_guest")),
             "hint": pace_hint(self.state, stamp),
             "game": games.view(self.state), "results": list(live.get("results", {}).values()),
+            "cues": [{k: m[k] for k in ("id", "name", "time", "at", "status", "trigger",
+                                         "until", "showing", "routing", "auto", "audio", "display") if k in m}
+                     for m in live["moments"] if "trigger" in m],
         }
         if user.is_admin:
             view.update({k: live[k] for k in ("plan", "activities", "status", "pace", "moments")})
@@ -182,6 +189,7 @@ class Host:
         if await self.store.async_load() != candidate:
             raise OSError("Could not verify party state")
         previous, self.state = self.state, candidate
+        self.rooms.sync(previous["live"])
         self.music.sync(previous["live"])
         async_dispatcher_send(self.hass, SIGNAL)
         for event in events:
@@ -206,7 +214,7 @@ class Host:
             if user is not None:
                 if (not self.allowed(user) or op in ("suggest", "dj_boundary")
                         or (op in ("dj_claim", "dj_done") and radio.output(self.state))
-                        or (not user.is_admin and op not in (*GUEST_OPS, "answer"))):
+                        or (not user.is_admin and op not in (*GUEST_OPS, "answer", "cue"))):
                     raise PermissionError
                 if phone is not None and (
                     self.state["hosts"].get(user.id) != phone or not eligible(user)
@@ -215,6 +223,15 @@ class Host:
                     raise PermissionError
             now = dt_util.now()
             stamp = int(now.timestamp())
+            if self.recovering:
+                recovered = deepcopy(self.state)
+                programmes.recover(recovered["live"], stamp)
+                if recovered != self.state:
+                    recovered["revision"] += 1
+                    await self.commit(recovered, [])
+                self.recovering = False
+            if op == "start" and (self.rooms.test or self.rooms.jobs or self.rooms.owned):
+                raise Conflict("Wait for the room test or finish restoring devices.")
             if op in radio.LIVE_OPS:
                 candidate, events = transition(self.state, None, now)
                 radio.update(self.state, candidate, events, stamp)
@@ -275,6 +292,9 @@ class Host:
 
     async def close(self) -> None:
         async with self.lock:
+            if self.rooms.test:
+                self.rooms.finish_test()
+                await asyncio.gather(*self.rooms.jobs.values(), return_exceptions=True)
             self.closed = True
             self.stop_phone()
             if self.stop_presence:
@@ -283,6 +303,7 @@ class Host:
                 self.cancel()
                 self.cancel = None
         await self.music.close()
+        await self.rooms.close()
 
 
 def require_host(handler):
@@ -416,13 +437,63 @@ async def handle_library(hass, connection, msg):
         connection.send_result(msg["id"], result)
 
 
+@websocket_api.websocket_command({
+    "type": f"{DOMAIN}/check_time",
+    probatio.Required("command"): dict,
+})
+@require_host
+@callback
+def check_time(hass, connection, msg):
+    host = hass.data.get(DOMAIN)
+    if not host or host.closed or not host.state["live"]:
+        connection.send_error(msg["id"], "unavailable", "No live party.")
+        return
+    try:
+        result = rooms.reschedule_preview(host.state, msg["command"], dt_util.now())
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+    else:
+        connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({
+    "type": f"{DOMAIN}/rooms",
+    probatio.Required("command"): dict,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_rooms(hass, connection, msg):
+    host = hass.data.get(DOMAIN)
+    if not host or host.closed or not connection.user.is_active:
+        connection.send_error(msg["id"], "unavailable", "HA Party is offline.")
+        return
+    cmd = msg["command"]
+    try:
+        async with host.lock:
+            if host.closed:
+                raise Conflict("HA Party is offline.")
+            if cmd.get("op") == "save":
+                await rooms.save(host, cmd)
+                result = host.snapshot(connection.user)
+            else:
+                result = host.rooms.control(cmd)
+    except ValueError as err:
+        connection.send_error(msg["id"], "rooms", str(err))
+    except OSError:
+        connection.send_error(msg["id"], "save_failed", "Could not verify room settings.")
+    else:
+        connection.send_result(msg["id"], result)
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register static panel code and authenticated APIs once per Core process."""
     await hass.http.async_register_static_paths([
         StaticPathConfig(MODULE, str(Path(__file__).with_name("panel.js")), False)
     ])
     hass.http.register_view(audio.AudioView())
-    for handler in (subscribe, handle_command, host_directory, handle_studio, handle_music, handle_library):
+    hass.http.register_view(rooms.ScreenView())
+    for handler in (subscribe, handle_command, host_directory, handle_studio, handle_music,
+                    handle_library, handle_rooms, check_time):
         websocket_api.async_register_command(hass, handler)
     return True
 

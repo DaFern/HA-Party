@@ -5,7 +5,7 @@ device-specific automations. HA Party starts with the reusable scheduling
 rules. It does not import an existing installation. Keep the original setup
 available until the features you rely on have been rehearsed.
 
-## Available in 0.6.0
+## Available in 0.7.0
 
 Recreate each occasion as a saved plan. Use activities for things the host
 chooses to start and moments for things that happen at a particular clock
@@ -68,12 +68,26 @@ levels after finishing. End and reopen the plan with no scores or used
 questions. Pack imports are separate from saved plans; keep originals
 private and outside the repository.
 
-## Proposed next stage
+## Room and finale rehearsal
 
-**Room effects and special occasions.** Map optional scenes, lighting limits,
-   displays and input routing per installation. Make countdowns and other timed
-   programmes opt-in, with a clock rehearsal and a way to cancel. A generic
-   moment is not a calibrated audio cue.
+Recreate [room looks](../README.md#rooms-and-guest-screens) locally. Check fixed
+brightness and caps first, including values copied from scenes. Start with
+the screen-only rehearsal. Then confirm a single look's device list and check
+each input, white temperature and restoration. Change one light manually
+during rehearsal; it should stay as adjusted. Check that an offline TV
+doesn't block other steps.
+
+In a disposable plan, try a manual cake cue, a quiz question on a separate
+guest browser and a toast tied to finishing a game. Remove lighting or
+inputs one at a time. Switch directly between two TV activities. Check that
+answers never appear on the guest screen. Test **Hold**, **Reschedule**,
+two simultaneous **Go now** taps, **Stop & restore** and a disconnected
+receiver. Reconnect and retry only that device; listen for duplicate speech.
+
+Use a new **Countdown** rather than a simple reminder. Verify tomorrow's
+date, measure input switching and announcement latency, and adjust leads.
+On a test installation, restart during the lead-in and confirm **Missed**,
+no replay and paused room control. Check lights and inputs before resuming.
 
 ## Rehearsal and cutover
 
@@ -83,8 +97,8 @@ restart recovery on a test installation. Try two different host accounts and
 test both phones. Confirm one group arrival, queue a welcome and mark someone
 left. Check the welcome event when the activity finishes. Race two answers to
 one timer, check clearing and follow a stale link. Remove a co-host while their
-panel is open and confirm access ends. Before enabling any future device
-adapter, check the target room, volume restoration and manual overrides. Give
+panel is open and confirm access ends. Before enabling device control,
+check the target room, volume restoration and manual overrides. Give
 only one system control of a device or timed cue at a time. To roll back, end
 the test session and return control to the original setup.
 

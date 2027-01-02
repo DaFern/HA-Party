@@ -72,7 +72,9 @@ def _outbox(state):
 
 def _message(state, prompt):
     live = state["live"]
-    if ids := prompt["ids"]:
+    if prompt.get("cue"):
+        text = prompt["label"]
+    elif ids := prompt["ids"]:
         guests = [live["guests"][k] for k in ids]
         names = [g["name"] if g["on_air"] else "Guest" for g in guests]
         label = " & ".join(names[:3])

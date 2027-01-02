@@ -187,7 +187,8 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         bank = result["bank"]
         self.assertEqual(await request("library", "check", bank=bank), {"count": 2, "missing": []})
         plan_id, plan = next(iter(self.host.state["plans"].items()))
-        row = dict(plan["activities"][0], game={"kind": "quiz", "bank": bank, "questions": 2})
+        row = dict(plan["activities"][0], question=True,
+                   game={"kind": "quiz", "bank": bank, "questions": 2})
         await self.command("save", id=plan_id, name=plan["name"], moments=[], activities=[row])
         with self.assertRaisesRegex(ValueError, "Detach"):
             await party.library.manage(self.host, admin.user, {"op": "remove", "bank": bank,
@@ -197,6 +198,8 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         context = {"activity": row["id"], "session": self.host.state["live"]["session"]}
         response = await request("command", "game", action="next", **context)
         self.assertEqual(response["live"]["game"]["prompt"], "First prompt")
+        self.assertEqual(await self.screen(), {"text": "First prompt"})
+        old_key = self.host.rooms.key
         for conn in connections:
             payloads = str(conn.send_event.call_args_list) + str(conn.send_result.call_args_list)
             self.assertNotIn("Hidden", payloads)
@@ -209,6 +212,9 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         self.host = self.hass.data["ha_party"]
         self.assertEqual(self.host.snapshot(guest.user)["live"]["game"], response["live"]["game"])
         await request("command", "game", action="reveal", **context)
+        self.assertEqual(await self.screen(), {"text": "First prompt"})
+        with self.assertRaises(party.rooms.web.HTTPNotFound):
+            await self.screen(old_key)
         await self.advance(901)
         for conn in connections:
             payload = conn.send_event.call_args.args[1]
@@ -217,6 +223,320 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
             conn.subscriptions[1]()
         self.assertNotIn("Hidden", str(self.events) + str(self.sent))
         self.assertTrue(self.sent)
+
+    def room(self, op, **fields):
+        return self.host.rooms.control({"op": op, "revision": self.host.state["revision"], **fields})
+
+    async def screen(self, key=None):
+        request = SimpleNamespace(app={party.rooms.KEY_HASS: self.hass},
+                                  headers={"X-Party-Screen": key or self.room("screen")["key"]})
+        return json.loads((await party.rooms.ScreenView().post(request)).text)
+
+    async def prepare_rooms(self):
+        self.users = {"one": SimpleNamespace(id="one", is_active=True, is_admin=True)}
+        self.now = datetime(2031, 12, 31, 23, 54, tzinfo=UTC)
+        self.enterContext(patch.object(party.dt_util, "now", side_effect=lambda: self.now))
+        self.writes = []
+        self.lamp, self.tv = "light.example", "media_player.display"
+        self.light_attrs = {"supported_color_modes": ["brightness"]}
+        self.tv_attrs = {"source_list": ["Home", "Quiz", "Console"]}
+        self.hass.states.async_set(self.lamp, "off", self.light_attrs)
+        self.hass.states.async_set(self.tv, "on", dict(self.tv_attrs, source="Home"))
+
+        @callback
+        def device(call):
+            entity = call.data["entity_id"]
+            self.writes.append((entity, call.service, call.data.get("brightness", call.data.get("source"))))
+            if entity == self.lamp:
+                if call.service == "turn_on":
+                    self.hass.states.async_set(entity, "on", dict(self.light_attrs, brightness=call.data["brightness"]))
+                else:
+                    self.hass.states.async_set(entity, "off", self.light_attrs)
+            else:
+                self.hass.states.async_set(entity, "on", dict(self.tv_attrs, source=call.data["source"]))
+
+        for domain, service in (("light", "turn_on"), ("light", "turn_off"), ("media_player", "select_source")):
+            self.hass.services.async_register(domain, service, device)
+        self.config = {
+            "devices": {self.lamp: {"limit": 20, "fixed": True}, self.tv: {"name": "Screen"}},
+            "looks": {
+                "Warm": {self.lamp: {"brightness": 255}, self.tv: {"source": "Quiz"}},
+                "Game": {self.lamp: {"brightness": 1}, self.tv: {"source": "Console"}},
+            },
+        }
+        handle, schema = self.hass.data["websocket_api"]["ha_party/rooms"]
+        connection = Mock(user=self.users["one"])
+        msg = schema({"id": 5, "type": "ha_party/rooms", "command": {
+            "op": "save", "revision": 0, "rooms": self.config}})
+        with self.assertRaises(Unauthorized):
+            handle(self.hass, Mock(user=SimpleNamespace(is_admin=False)), msg)
+        handle(self.hass, connection, msg)
+        await self.hass.async_block_till_done()
+        connection.send_result.assert_called_once()
+        self.assertEqual(self.store.state["rooms"]["devices"][self.lamp]["limit"], 20)
+        self.rows = [{"name": n, "look": n, "minutes": 10, "short": 5, "priority": "must"}
+                     for n in ("Warm", "Game")]
+
+    async def room_party(self, moments, **more):
+        await self.command("save", name="Party", activities=self.rows, moments=moments, **more)
+        self.plan = next(iter(self.host.state["plans"]))
+        await self.command("start", id=self.plan)
+        await self.hass.async_block_till_done()
+        live = self.host.state["live"]
+        self.session = live["session"]
+        return live
+
+    async def test_preview_midnight_and_rehearsal_restore(self):
+        await self.prepare_rooms()
+        self.hass.states.async_set(self.tv, "unavailable")
+        draft = {"name": "Rehearse", "activities": self.rows, "moments": [
+            {"name": "Midnight", "time": "00:00", "trigger": "clock", "auto": True, "display": 10},
+            {"name": "Other", "time": "23:59", "trigger": "clock", "duration": 65}]}
+        report = self.room("preview", draft=draft)
+        self.assertIn("01 Jan 2032", report["timeline"][1])
+        for word in ("Overlap", "passed", "Offline"):
+            self.assertIn(word, str(report["warnings"]))
+        self.hass.states.async_set(self.tv, "on", dict(self.tv_attrs, source="Home"))
+        preview = self.room("test", look="Warm")
+        self.assertEqual(preview["devices"], [self.lamp, self.tv])
+        self.assertFalse(self.writes)
+        link = self.room("test_screen")["key"]
+        self.assertEqual(await self.screen(link), {})
+        self.now += timedelta(minutes=5, seconds=55)
+        self.room("test", look="Warm", confirm=preview["devices"])
+        await self.hass.async_block_till_done()
+        self.assertIn((self.lamp, "turn_on", 20), self.writes)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Quiz")
+        self.now += timedelta(seconds=6)
+        projected = await self.screen(link)
+        self.assertEqual(projected["until"] - projected["now"], 4)
+        self.room("stop_test")
+        await self.hass.async_block_till_done()
+        self.assertIsNone(self.host.rooms.key)
+        with self.assertRaises(party.rooms.web.HTTPNotFound):
+            await self.screen(link)
+        self.assertFalse(self.events)
+        self.assertEqual(self.host.state["revision"], 1)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Home")
+        self.assertTrue(self.hass.states.is_state(self.lamp, "off"))
+
+    async def test_input_lead_hold_and_checked_reschedule(self):
+        await self.prepare_rooms()
+        live = await self.room_party([{"name": "Finale", "trigger": "clock", "time": "00:00",
+                                       "auto": True, "display": 10, "route": 5, "look": "Warm"}])
+        args = {"session": self.session, "cue": live["moments"][0]["id"]}
+        await self.advance(345)
+        self.assertEqual(self.writes, [(self.tv, "select_source", "Quiz")])
+        self.assertEqual(await self.screen(), {})
+        await self.command("cue", action="hold", **args)
+        await self.advance(5)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Home")
+        self.assertEqual(await self.screen(), {})
+        handle, schema = self.hass.data["websocket_api"]["ha_party/check_time"]
+        conn = Mock(user=self.users["one"])
+        handle(self.hass, conn, schema({"id": 6, "type": "ha_party/check_time", "command": {
+            **args, "revision": self.host.state["revision"], "time": "00:01"}}))
+        at = conn.send_result.call_args.args[1]["at"]
+        self.assertEqual(at, self.now.timestamp() + 70)
+        self.assertEqual(self.host.state["live"]["moments"][0]["status"], "held")
+        await self.command("cue", action="reschedule", time="00:01", at=at, **args)
+        await self.advance(55)
+        await self.advance(5)
+        self.assertEqual((await self.screen())["until"], at)
+        await self.command("cue", action="skip", **args)
+        await self.advance(10)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Home")
+        self.assertFalse(any(entity == self.lamp for entity, _, _ in self.writes))
+        self.assertEqual([e["kind"] for e in self.events], ["party_started"])
+
+    async def test_room_handover_manual_override_and_stop(self):
+        await self.prepare_rooms()
+        live = await self.room_party([{"name": "Cake", "trigger": "tap", "message": "Cheers", "look": "Warm"}])
+        first, second = live["activities"]
+        await self.command("play", activity_id=first["id"])
+        await self.advance(1)
+        await self.command("play", activity_id=second["id"])
+        await self.advance(1)
+        self.assertEqual([v for e, _, v in self.writes if e == self.tv], ["Quiz", "Console"])
+        args = {"session": self.session, "cue": live["moments"][0]["id"]}
+        await self.command("cue", action="go", **args)
+        await self.advance(1)
+        self.assertEqual(await self.screen(), {"text": "Cheers"})
+        self.hass.states.async_set(self.lamp, "on", dict(self.light_attrs, brightness=17))
+        await self.advance(1)
+        await self.command("cue", action="stop", **args)
+        await self.advance(1)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Console")
+        self.assertIn(self.lamp, self.host.rooms.released)
+        await self.command("end")
+        await self.advance(1)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Home")
+        self.assertEqual(self.hass.states.get(self.lamp).attributes["brightness"], 17)
+        self.assertEqual([v for e, _, v in self.writes if e == self.lamp], [20])
+
+    async def test_scene_limits_and_independent_steps(self):
+        await self.prepare_rooms()
+        config = SimpleNamespace(states={self.lamp: SimpleNamespace(state="on", attributes={"brightness": 220})})
+        self.hass.data[party.rooms.DATA_PLATFORM] = SimpleNamespace(
+            entities={"scene.demo": SimpleNamespace(scene_config=config)})
+        self.assertEqual(self.room("scene", scene="scene.demo"), {self.lamp: {"brightness": 220}})
+        config.states[self.lamp].attributes["flash"] = "long"
+        with self.assertRaises(ValueError):
+            self.room("scene", scene="scene.demo")
+        self.config["devices"][self.lamp]["fixed"] = False
+        await party.rooms.save(self.host, {"revision": 1, "rooms": self.config})
+        live = await self.room_party([
+            {"name": "Lights", "trigger": "tap", "look": "Warm", "omit_inputs": True},
+            {"name": "Screen", "trigger": "tap", "look": "Game", "omit_lights": True}])
+        for moment in live["moments"]:
+            await self.command("cue", session=self.session, action="go", cue=moment["id"])
+            await self.advance(1)
+        self.assertEqual([v for e, _, v in self.writes if e == self.tv], ["Console"])
+        self.assertEqual([v for e, _, v in self.writes if e == self.lamp], [20, None])
+
+    async def test_no_late_launch_at_restart(self):
+        await self.prepare_rooms()
+        await self.room_party([{"name": "Finale", "trigger": "clock", "time": "00:00",
+                                "auto": True, "display": 10, "message": "Cheers", "look": "Warm"}])
+        await self.advance(350)
+        self.assertIn("until", await self.screen())
+        await party.async_unload_entry(self.hass, self.entry)
+        self.now += timedelta(seconds=11)
+        await party.async_setup_entry(self.hass, self.entry)
+        self.host = self.hass.data["ha_party"]
+        self.assertEqual(self.host.state["live"]["moments"][0]["status"], "missed")
+        self.assertEqual(await self.screen(), {})
+        self.assertFalse(self.writes)
+        self.assertEqual([e["kind"] for e in self.events], ["party_started"])
+
+    async def test_slow_cleanup_yields_to_new_game(self):
+        await self.prepare_rooms()
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def select(call):
+            if call.data["source"] == "Home":
+                entered.set()
+                await resume.wait()
+            self.hass.states.async_set(self.tv, "on", dict(self.tv_attrs, source=call.data["source"]))
+
+        self.hass.services.async_register("media_player", "select_source", select)
+        live = await self.room_party([])
+        first, second = live["activities"]
+        await self.command("play", activity_id=first["id"])
+        await self.advance(1)
+        await self.command("finish")
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        await self.command("play", activity_id=second["id"])
+        resume.set()
+        await self.advance(1)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Console")
+        self.assertFalse(self.host.rooms.failures)
+        await self.command("end")
+        await self.advance(1)
+        self.assertEqual(self.hass.states.get(self.tv).attributes["source"], "Home")
+
+    async def test_hold_rearms_only_unclaimed_audio(self):
+        await self.prepare_studio()
+        plan = self.host.state["plans"][self.plan]
+        moment = dict(plan["moments"][0], trigger="clock", auto=True, speak=True, audio=10)
+        await self.command("save", id=self.plan, **{**plan, "moments": [moment]})
+        await self.publish("moment-" + moment["id"])
+        await self.start_show()
+        args = {"session": self.session, "cue": moment["id"]}
+        at = self.host.state["live"]["moments"][0]["at"]
+        await self.advance(at - int(self.now.timestamp()) - 10)
+        old = self.radio["queue"][0]["id"]
+        await self.command("cue", action="hold", **args)
+        self.assertFalse(self.radio["queue"])
+        with self.assertRaisesRegex(ValueError, "lead-in"):
+            await self.command("cue", action="reschedule", time=moment["time"], **args)
+        later = (self.now + timedelta(seconds=70)).strftime("%H:%M")
+        await self.command("cue", action="reschedule", time=later, **args)
+        await self.advance(60)
+        item = self.radio["queue"][0]["id"]
+        self.assertNotEqual(item, old)
+        await self.dj("claim", item=item)
+        await self.command("cue", action="hold", **args)
+        self.assertIsNone(self.radio["speaking"])
+        await self.command("cue", action="go", **args)
+        self.assertFalse(self.radio["queue"])
+        self.assertEqual(self.radio["used"].count("moment-" + moment["id"]), 1)
+
+    async def test_targeted_retry_after_speech_and_end_offline(self):
+        await self.prepare_studio()
+        tv = "media_player.display"
+        config = {"devices": {tv: {}}, "looks": {"Show": {tv: {"source": "Console"}}}}
+        await party.rooms.save(self.host, {"revision": self.host.state["revision"], "rooms": config})
+        plan = self.host.state["plans"][self.plan]
+        at = (self.now + timedelta(minutes=3)).replace(second=0)
+        await self.command("save", id=self.plan, **{**plan, "moments": [
+            {"name": "Toast", "trigger": "clock", "time": at.strftime("%H:%M"), "auto": True,
+             "look": "Show", "speak": True, "audio": 5, "duration": 0}]})
+        cue = "moment-" + self.host.state["plans"][self.plan]["moments"][0]["id"]
+        await self.publish(cue)
+        saved = self.host.state["plans"][self.plan]
+        take = self.host.state["studios"][self.plan]["cards"][cue]["published"]
+        muted = dict(saved["moments"][0], speak=False)
+        await self.command("save", id=self.plan, **{**saved, "moments": [muted]})
+        await self.command("save", id=self.plan, **saved)
+        self.assertEqual(self.host.state["studios"][self.plan]["cards"][cue]["published"], take)
+        await self.start_show()
+        await self.advance(int((at - self.now).total_seconds()) - 5)
+        item = self.radio["queue"][0]
+        self.assertEqual(item["cue"], cue)
+        await self.dj("claim", item=item["id"])
+        await self.dj("done", item=item["id"])
+        await self.advance(5)
+        self.assertIn(tv, self.host.rooms.failures)
+        sources = ["Home", "Console"]
+
+        @callback
+        def select(call):
+            self.hass.states.async_set(tv, "on", {"source_list": sources, "source": call.data["source"]})
+
+        self.hass.services.async_register("media_player", "select_source", select)
+        self.hass.states.async_set(tv, "on", {"source_list": sources, "source": "Home"})
+        self.room("retry", entity=tv)
+        await self.advance(1)
+        self.assertEqual(self.hass.states.get(tv).attributes["source"], "Console")
+        self.assertFalse(self.radio["queue"])
+        self.assertEqual(self.radio["used"].count(cue), 1)
+        self.assertEqual(sum(e["kind"] == "moment" for e in self.events), 1)
+        self.hass.states.async_set(tv, "unavailable")
+        await self.advance(1)
+        self.assertIn(tv, self.host.rooms.failures)
+        await self.command("end")
+        await self.advance(1)
+        self.hass.states.async_set(tv, "on", {"source_list": sources, "source": "Console"})
+        self.room("retry", entity=tv)
+        await self.advance(1)
+        self.assertEqual(self.hass.states.get(tv).attributes["source"], "Home")
+        self.assertFalse(self.host.rooms.owned)
+
+    async def test_shared_cue_and_competing_hosts(self):
+        await self.prepare_hosts()
+        await self.command("end")
+        key, plan = next(iter(self.host.state["plans"].items()))
+        await self.command("save", id=key, name="Party", activities=plan["activities"],
+                           moments=[{"name": "Toast", "trigger": "start", "index": 0}])
+        await self.command("start", id=key)
+        await self.command("play", activity_id=self.game)
+        await self.advance(1)
+        self.assertEqual(len(self.sent), 2)
+        hold = self.sent[0][1]["data"]["actions"][0]["action"]
+        self.reply(hold, self.sent[0][0].removeprefix("mobile_app_"))
+        await self.hass.async_block_till_done()
+        state = self.host.snapshot(self.users["two"])
+        self.assertNotIn("rooms", state)
+        cue = state["live"]["cues"][0]
+        self.assertEqual(cue["status"], "held")
+        cmd = {"op": "cue", "session": state["live"]["session"], "revision": state["revision"],
+               "cue": cue["id"], "action": "go"}
+        results = await asyncio.gather(*(self.host.apply(cmd, user=self.users[u]) for u in ("one", "two")),
+                                       return_exceptions=True)
+        self.assertEqual(sum(isinstance(r, party.Conflict) for r in results), 1)
+        await self.advance(1)
+        self.assertEqual(sum(e["kind"] == "moment" for e in self.events), 1)
 
     async def prepare_hosts(self):
         self.users = {uid: SimpleNamespace(id=uid, name=uid, is_active=True, is_admin=uid == "one",

@@ -4,12 +4,13 @@ Plan a party once and host it from the Home Assistant sidebar. Start with **Birt
 **Games night**, **New Year’s Eve** or a **Blank party**. Pick activities as you go.
 The timer tells you when time is up; the host decides when to move on.
 
-**0.6.0 · Games, quizzes & scoring** — one live party at a time. Administrators
+**0.7.0 · Rooms, guest screens & special moments** — one live party at a time. Administrators
 build plans, invite hosts and optionally prepare a personalised radio show.
 Share check-in and timer decisions from the panel or the Home Assistant
 Companion App. Keep a live Music Assistant queue across activities and route
 the DJ to party speakers. Turn any timer into a scoreboard, quiz or music
-round in **Settings**. Lighting and displays are [planned separately](docs/migration.md).
+round in **Settings**. Lights, TV inputs, a guest screen and special moments
+are optional. See the [rehearsal guide](docs/migration.md) before using real equipment.
 
 ## Manual installation
 
@@ -150,11 +151,12 @@ adults with active Home Assistant accounts. Invitations apply across this
 workspace's live parties until removed. The sidebar entry is visible to
 other users, but only hosts can read party data. Non-admin hosts see the
 current activity, timer, live questions, revealed answers, scores, attendance,
-queued welcomes and open decisions.
-They can manage attendance and answer decisions, not edit plans or hosts.
+queued welcomes, special moments and open decisions.
+They can manage attendance, run and reschedule moments, and answer decisions.
+Only administrators edit plans, room mappings and hosts.
 An administrator remains an administrator.
 
-Choose **Panel only**, **Important decisions** (arrivals and expired timers)
+Choose **Panel only**, **Important decisions** (arrivals, moments and expired timers)
 or **All prompts** (also five-minute warnings). For phone delivery, select
 a Companion App phone registered to that account and use **Test saved phone**.
 Add yourself for alerts too. Ambiguous or missing phone destinations are
@@ -325,18 +327,88 @@ a connection to Home Assistant but published clips need no internet or TTS.
 - **End party** cancels remaining timers and returns to your saved plans.
   You can edit or delete plans here. Starting again creates a fresh session.
 
-### Scheduled moments and recovery
+## Rooms and guest screens
 
-A moment is a one-off reminder and event. Each time you start, HA Party finds
+From standby, open **Rooms, looks & rehearsal → Set up rooms**. Map individual
+dimmable lights and powered TVs or receivers. Give them friendly names and
+set each light's maximum brightness in the 1–255 range. For a light that
+needs one exact brightness, tick **Always use this level** before saving.
+The fixed level or cap applies even to restoration. A light previously off
+returns to off. Use individual lights, not groups.
+
+Edit **Welcome**, **Dinner**, **Game on**, **Dance floor** and **Wind down**
+or make your own look. Start with **Leave alone** and opt devices in.
+Choose steady brightness, optional white temperature in kelvin, and inputs
+or apps exposed in a player's source list. For example, a **Games console**
+look might select two different HDMI inputs on the receiver and TV. Save
+mappings before copying lights from a local Home Assistant scene. This copies
+compatible steady white light settings once; it never activates the scene.
+Opaque scenes, flashing effects and mixed-device scenes are unsupported.
+
+Pick a party look in the editor. Activity and moment looks override individual
+devices; omitted devices keep the underlying look. Skip the lights or inputs
+independently. Starting an activity applies its look and guest message together.
+If an input is missing, continue by hand. **Retry this device** only reconciles
+that device against the current look or pending restoration. **Leave alone**
+releases it. Manual changes detected after a confirmed write take priority.
+Check the device yourself after any unconfirmed write.
+
+**Guest screen:** open **Room controls & guest screen → Guest screen link**
+and transfer the link to a browser on the TV or on its connected computer.
+Use a guest browser, never mirror a host panel. The link grants read-only
+access without signing into Home Assistant; share it only with intended viewers.
+It expires at party end or restart. Reopen the original link after refreshing.
+The screen shows only explicit guest messages, countdowns and optionally the
+current quiz question (**Settings → Show question on guest screen**).
+Music rounds show a neutral listening prompt. Answers stay off the screen
+even after reveal. Input selection does not launch a URL on the TV.
+
+## Special moments
+
+- **Cake:** add the recipe, choose a look, edit the message and optionally
+  cue a recording prepared and published in the DJ studio. **When I tap**
+  waits for **Go now**. No mapped devices or DJ are required.
+- **Toast:** choose **When an activity finishes** or **When an activity
+  starts**, select the activity and use **Ask me first**. The link follows
+  the activity when you reorder it. The host can hold or skip the cue.
+- **Countdown:** set **At a local time → Run on time**. Choose the reminder
+  in minutes, screen countdown in seconds, input switching lead before the
+  countdown, and DJ lead before the finale. For example, a 10-second countdown
+  with 5 seconds of input lead selects inputs 15 seconds before midnight.
+  Set a lead to zero to remove it. Clear the message or recording choice
+  independently. Give the look a duration, or use zero for manual stop.
+  Measure timing on your equipment: these offsets cannot guarantee frame
+  synchronisation. Quiet activities and DJ modes still apply.
+
+**Preview** checks the timeline without calling devices. **Start party**
+shows dates and warnings, including overlaps, passed times and offline targets.
+For a separate 15-second test, choose **Prepare rehearsal screen** on standby,
+open its link on the guest display, select a saved look and choose **Rehearse
+in room**. Confirm the device list. This uses a short test countdown, restores
+confirmed changes and never advances the plan or sends guest notifications.
+
+Both hosts see **Hold**, **Go now**, **Reschedule**, **Skip** and, during
+a moment, **Stop & restore**. The first accepted decision wins. Rescheduling
+changes this run only. A new running moment replaces the previous one.
+Stopping returns to the current activity or party look. Ending cancels pending
+steps and restores controlled devices. Already delivered speech may finish
+on the speaker. A device retry never replays speech or fires another event.
+
+### Clock times and recovery
+
+Each time you start, HA Party finds
 the next occurrence of each clock time in Home Assistant's time zone. Starting
-at 23:30 schedules 00:00 for the following day. A moment in the current minute
-fires immediately. A nonexistent local time skips to its next valid occurrence;
+at 23:30 schedules 00:00 for the following day. A nonexistent local time skips to its next valid occurrence;
 a repeated time fires only once.
 
 Home Assistant runs timers even with the panel closed. The panel shows the
-latest called moment and the full schedule under **Schedule & priorities**.
-On restart, moments less than a minute late can still fire; older ones are
-marked **Missed**. An expired activity comes back with a time-up prompt.
+next cue and additional moments below it. Old **Simple scheduled reminder**
+entries retain their one-minute grace period, including after restart. Use
+the **Countdown** recipe for a timed finale. After restart a programme whose
+lead-in or start was reached is marked **Missed** and requires a new time.
+Running sequences stop. Room ownership is deliberately forgotten: check
+devices manually, then **Resume room changes** to apply the current looks
+against a fresh baseline. An expired activity comes back with a time-up prompt.
 The integration records each outcome before sending its event, so an interruption
 between those steps can lose an event rather than repeat it.
 
@@ -357,7 +429,7 @@ out of them.
 | `party_started`, `party_ended` | — |
 | `activity_started`, `activity_done`, `activity_skipped` | `name` |
 | `five_minutes`, `time_up` | `name` |
-| `moment` | `name`, `at` (scheduled Unix time in seconds) |
+| `moment` | `name`, `at` (Unix seconds; scheduled for simple reminders, actual start for programmes), `cue` (programmes only) |
 | `welcome` | `guests` (consenting guests' `name`, `pronunciation`, `line`), `generic` (count of others) |
 
 For example, a `moment` named `Light the candles` can trigger an existing scene.
@@ -378,11 +450,13 @@ also require Home Assistant Core (tested with 2026.12.2 on Python 3.14)
 and the integration's `segno==1.6.6` dependency; they
 skip if Core is absent. They use Core's panel registration, WebSocket handlers
 and event bus, with in-memory storage, simulated TTS, playback clients,
-phone registrations, notification services, MA players and a mock HTTP server.
+phone registrations, notification services, MA players, lights, TV inputs,
+guest screen requests and a mock HTTP server.
 
 Open [`tests/panel.html`](tests/panel.html) locally in Chromium. The fixture
 uses a simulated connection and reports `PASS: 320px and 1000px` after exercising
 the catalogue, editor, guest groups, co-host controls, preview, live edits, undo and
 incoming updates, private auditions, paused batches, simulated live playback,
-pack readiness, game setup, writing time, reveal and score correction.
+pack readiness, game setup, writing time, reveal, score correction, room
+setup, rehearsal, recipes and shared moment controls.
 No frontend build is required.

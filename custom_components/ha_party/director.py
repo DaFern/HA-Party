@@ -6,9 +6,10 @@ from re import fullmatch
 from uuid import uuid4
 
 if __package__:
-    from . import games
+    from . import games, programmes
 else:  # Standalone Director without Home Assistant.
     import games
+    import programmes
 
 MAX_PLANS = 32
 MAX_ROWS = 40
@@ -75,6 +76,7 @@ def _lineup(rows: object, previous: list[dict]) -> list[dict]:
         if sound not in ("keep", "speak", "pause"):
             raise ValueError("Choose how this activity uses music.")
         settings = {"sound": sound} if sound != "keep" else {}
+        settings.update(programmes.effects(row))
         if "game" in row:
             settings["game"] = games.settings(row["game"])
             if settings["game"]["kind"] == "music":
@@ -165,21 +167,21 @@ def _plan(data: dict, previous: list[dict]) -> dict:
         raise ValueError("Choose a changeover length.")
     if not 0 <= defaults["gap"] <= 60:
         raise ValueError("Use 0–60 minutes for changeovers.")
+    activities = _lineup(data.get("activities"), previous)
     moments = []
     seen = set()
     for row in _rows(data.get("moments")):
         name = _name(row.get("name"))
-        clock = row.get("time")
-        if not isinstance(clock, str) or not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
-            raise ValueError("Set each moment’s time in 24-hour format.")
-        key = (clock, name.casefold())
+        moment = programmes.moment(row, name, activities, data["activities"])
+        key = (moment["time"], name.casefold())
         if key in seen:
             raise ValueError("Remove the duplicate moment.")
         seen.add(key)
-        moments.append({"name": name, "time": clock})
+        moments.append(moment)
     return {
         "name": _name(data.get("name")),
-        "activities": _lineup(data.get("activities"), previous),
+        "activities": activities,
+        "look": programmes.text(data.get("look", "")),
         "defaults": {**_settings(defaults), "gap": defaults["gap"]},
         "moments": moments,
         "guests": _guests(data.get("guests", [])),
@@ -258,9 +260,10 @@ def _start(key: str, plan: dict, now: datetime, pace: str) -> dict:
     if pace not in ("normal", "short"):
         raise ValueError("Choose a pace.")
     moments = sorted(
-        (dict(**row, at=_next_time(now, row["time"]), status="pending")
+        (dict(**row, at=_next_time(now, row["time"]) if row["time"] else None,
+              status="pending" if row["time"] else "ready" if row["trigger"] == "tap" else "waiting")
          for row in plan["moments"]),
-        key=lambda item: item["at"],
+        key=lambda item: item["at"] or float("inf"),
     )
     return {
         "plan": key,
@@ -279,7 +282,7 @@ def next_wake(state: dict) -> int | None:
     """Only schedule the next outstanding deadline, even with no panel open."""
     if not (live := state["live"]):
         return None
-    times = [m["at"] for m in live["moments"] if m["status"] == "pending"]
+    times = [t for m in live["moments"] for t in programmes.deadlines(m)]
     for prompt in live.get("prompts", {}).values():
         times.append(prompt["send_at"] if not prompt["ready"] else prompt["expires"])
     current = live["current"]
@@ -409,6 +412,8 @@ def _attendance_command(live: dict, cmd: dict, stamp: int) -> None:
 
 def choices(prompt: dict) -> dict:
     """The same choices are offered in the panel and on the phones."""
+    if prompt.get("cue"):
+        return {"hold": "Hold", "go": "Go now", "skip": "Skip"}
     if not prompt["ids"]:
         return {"finish": "Finish", "extend": "+10 min", "keep": "Keep playing"}
     options = {"now": "Welcome now"}
@@ -439,15 +444,20 @@ def pace_hint(state: dict, stamp: int) -> str:
     return "Even Short pace is tight. Consider moving a game after the next moment."
 
 
-def _answer(live: dict, cmd: dict, stamp: int, events: list) -> None:
+def _answer(live: dict, cmd: dict, now: datetime, events: list) -> None:
+    stamp = int(now.timestamp())
     key, choice = cmd.get("prompt"), cmd.get("choice")
     prompt = live["prompts"].get(key) if isinstance(key, str) else None
     if (not prompt or stamp >= prompt["expires"]
             or cmd.get("session") != live["session"] or prompt["session"] != live["session"]
-            or cmd.get("activity", "") != prompt["activity"] or prompt["activity"] != _playing(live)
+            or cmd.get("activity", "") != prompt["activity"]
+            or (not prompt.get("cue") and prompt["activity"] != _playing(live))
             or not isinstance(choice, str) or choice not in choices(prompt)):
         raise Conflict("Already handled or expired. Check the current party.")
     del live["prompts"][key]
+    if prompt.get("cue"):
+        programmes.command(live, {**cmd, "cue": prompt["cue"], "action": choice}, now, events, _next_time)
+        return
     if not (ids := prompt["ids"]):
         _activity(live, {"op": choice}, stamp, events)
         return
@@ -466,13 +476,16 @@ def _tick(live: dict, stamp: int, events: list) -> None:
     for key, prompt in list(live["prompts"].items()):
         if stamp >= prompt["expires"]:
             del live["prompts"][key]
-        elif prompt["activity"] != _playing(live):
+        elif not prompt.get("cue") and prompt["activity"] != _playing(live):
             del live["prompts"][key]
             if prompt["ids"]:
                 _prompt(live, prompt["kind"], stamp, prompt["ids"])
         elif stamp >= prompt["send_at"]:
             prompt["ready"] = True
     for moment in live["moments"]:
+        if "trigger" in moment:
+            programmes.tick(live, moment, stamp, events)
+            continue
         if moment["status"] != "pending" or moment["at"] > stamp:
             continue
         if stamp - moment["at"] >= MOMENT_GRACE:
@@ -546,7 +559,7 @@ def _activity(live: dict, cmd: dict, stamp: int, events: list, banks=None) -> No
     elif not current or op not in ("finish", "skip", "extend", "keep"):
         raise ValueError("That control is unavailable.")
 
-    live["prompts"] = {k: p for k, p in live["prompts"].items() if p["ids"]}
+    live["prompts"] = {k: p for k, p in live["prompts"].items() if p["ids"] or p.get("cue")}
     if op == "extend":
         current.update(due=max(stamp, current["due"] or 0) + 600, warned=False, over=False)
         return
@@ -556,6 +569,7 @@ def _activity(live: dict, cmd: dict, stamp: int, events: list, banks=None) -> No
     live.pop("undo", None)
     if current:
         status = "skipped" if op == "skip" else "done"
+        programmes.activity_ended(live, current["id"], status == "skipped")
         if "game" in current and status == "done":
             games.finish(live, current)
         live["status"][current["id"]] = status
@@ -596,23 +610,30 @@ def transition(state: dict, cmd: dict | None, now: datetime) -> tuple[dict, list
         if op == "answer":
             if not live:
                 raise Conflict("Already handled. That party has ended.")
-            _answer(live, cmd, stamp, events)
+            _answer(live, cmd, now, events)
         elif live:
             if op == "end":
                 events.append({"kind": "party_ended"})
                 candidate["live"] = None
             elif op in GUEST_OPS:
                 _attendance_command(live, cmd, stamp)
+            elif op == "cue":
+                programmes.command(live, cmd, now, events, _next_time)
             elif op in ("edit_tonight", "undo_lineup"):
                 _edit_tonight(live, cmd)
                 games.validate(live["activities"], candidate.get("banks", {}))
+                programmes.validate({**plans[live["plan"]], "activities": live["activities"]},
+                                    candidate.get("rooms", {}))
             elif op == "game":
                 games.command(live, cmd, stamp)
             elif op == "save_as":
                 if cmd.get("session") != live["session"]:
                     raise Conflict("That party has ended.")
+                positions = {a["id"]: i for i, a in enumerate(live["activities"])}
                 _save(plans, {
                     **plans[live["plan"]], "name": cmd.get("name"),
+                    "moments": [{**m, "index": positions.get(m.get("activity"))}
+                                for m in plans[live["plan"]]["moments"]],
                     "activities": [
                         {**row, "id": None} for row in live["activities"]
                     ],
@@ -626,10 +647,15 @@ def transition(state: dict, cmd: dict | None, now: datetime) -> tuple[dict, list
             if op == "save":
                 plan = _save(plans, cmd, key)
                 games.validate(plan["activities"], candidate.get("banks", {}))
+                programmes.validate(plan, candidate.get("rooms", {}))
             elif op == "delete" and key:
                 del plans[key]
             elif op == "start" and key:
                 live = candidate["live"] = _start(key, plans[key], now, cmd.get("pace", "normal"))
+                if "schedule" in cmd and cmd["schedule"] != {
+                    m["id"]: m["at"] for m in live["moments"] if m["at"]
+                }:
+                    raise Conflict("The schedule changed. Check the start date again.")
                 events.append({"kind": "party_started"})
             else:
                 raise ValueError("That command needs a party.")

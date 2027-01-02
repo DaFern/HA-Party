@@ -95,6 +95,65 @@ class DirectorTests(unittest.TestCase):
         self.start_with("01:30")
         self.assertEqual(next_wake(self.state), datetime(2028, 3, 27, 0, 30, tzinfo=UTC).timestamp())
 
+    def test_midnight_hold_reschedule_and_expiry(self):
+        self.run_command("save", name="Friday", id=self.key, activities=[], moments=[
+            {"name": "Finale", "trigger": "clock", "time": "00:00", "auto": True, "display": 10,
+             "message": "Cheers", "remind": 5, "duration": 20}])
+        self.run_command("start", id=self.key)
+        live = self.state["live"]
+        m = live["moments"][0]
+        self.assertEqual(m["at"], self.now.timestamp() + 600)
+        self.assertEqual(next_wake(self.state), m["at"] - 300)
+        cmd = {"session": live["session"], "cue": m["id"]}
+        self.now += timedelta(seconds=300)
+        self.run_command()
+        prompt = next(iter(self.state["live"]["prompts"]))
+        self.assertEqual(next_wake(self.state), m["at"] - 10)
+        self.now += timedelta(seconds=290)
+        self.run_command()
+        self.assertTrue(self.state["live"]["moments"][0]["showing"])
+        self.run_command("answer", prompt=prompt, activity=None, choice="hold", **cmd)
+        self.assertIsNone(next_wake(self.state))
+        self.now += timedelta(seconds=12)
+        self.assertEqual(self.run_command(), [])
+        self.assertEqual(self.state["live"]["moments"][0]["status"], "held")
+        self.run_command("cue", action="reschedule", time="00:02", **cmd)
+        self.now += timedelta(seconds=108)
+        self.assertEqual(self.run_command(), [])
+        self.now += timedelta(seconds=10)
+        self.assertEqual(self.run_command(), ["moment"])
+        self.assertEqual(next_wake(self.state), self.now.timestamp() + 20)
+        with self.assertRaises(ValueError):
+            self.run_command("cue", action="go", **cmd)
+        self.now += timedelta(seconds=20)
+        self.assertEqual(self.run_command(), [])
+        self.assertIsNone(next_wake(self.state))
+        self.assertEqual(self.state["plans"][self.key]["moments"][0]["time"], "00:00")
+
+    def test_activity_links_move_with_rows_and_skip_cancels(self):
+        rows = self.state["plans"][self.key]["activities"]
+        moments = [{"name": "Intro", "trigger": "start", "activity": self.game},
+                   {"name": "Outro", "trigger": "finish", "activity": self.game, "auto": True}]
+        self.run_command("save", name="Friday", id=self.key, activities=rows, moments=moments)
+        self.run_command("start", id=self.key)
+        session = self.state["live"]["session"]
+        self.run_command("edit_tonight", session=session, activities=rows[::-1])
+        self.run_command("save_as", session=session, name="Another")
+        copy = next(p for p in self.state["plans"].values() if p["name"] == "Another")
+        self.assertEqual(copy["activities"][1]["id"], copy["moments"][1]["activity"])
+        self.assertNotEqual(copy["moments"][1]["activity"], self.game)
+        self.run_command("play", activity_id=self.game)
+        self.assertEqual(self.state["live"]["moments"][0]["status"], "ready")
+        self.assertEqual(self.run_command("skip"), ["activity_skipped"])
+        self.assertFalse(self.state["live"]["prompts"])
+        self.assertEqual([m["status"] for m in self.state["live"]["moments"]], ["skipped"] * 2)
+        self.run_command("end")
+        self.run_command("start", id=self.key)
+        self.run_command("play", activity_id=self.game)
+        self.assertEqual(self.run_command("finish"), ["activity_done", "moment"])
+        self.run_command("end")
+        self.assertIsNone(next_wake(self.state))
+
     def test_repeated_hour(self):
         self.now = datetime(2028, 10, 29, 1, 45, tzinfo=ZoneInfo("Europe/London"), fold=0)
         self.start_with("01:30")

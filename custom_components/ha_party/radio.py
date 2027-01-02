@@ -38,6 +38,12 @@ def initial(config):
 
 
 def valid(live, item, now):
+    if item.get("programme") and not any(
+        m.get("id") == item["programme"] and m["status"] in ("pending", "running")
+        and m["at"] == item["scheduled"]
+        for m in live["moments"]
+    ):
+        return False
     if item["expires"] <= now:
         return False
     if item["guest"]:
@@ -138,9 +144,9 @@ def update(before, state, events, now):
         elif kind == "activity_done" and not current and not live["queued"] and not radio["queue"]:
             if not any(e["kind"] == "welcome" for e in events) and radio["mode"] == "on":
                 enqueue(live, sheet, "done", now)
-        elif kind == "moment":
+        elif kind == "moment" and not event.get("cue"):
             moment = next(m for m in live["moments"]
-                          if m["at"] == event["at"] and m["name"] == event["name"])
+                          if "trigger" not in m and m["at"] == event["at"] and m["name"] == event["name"])
             if "id" in moment:
                 enqueue(live, sheet, "moment-" + moment["id"], now, direct=True)
         elif kind == "welcome":
@@ -155,6 +161,17 @@ def update(before, state, events, now):
                     generic.append(key)
             if generic:
                 enqueue(live, sheet, "welcome", now, present=generic)
+    claimed = {m.get("id") for m in (before["live"] or {}).get("moments", []) if m.get("spoken")}
+    for m in live["moments"]:
+        if m.get("spoken") and m["id"] not in claimed and m["status"] in ("pending", "running"):
+            cue = "moment-" + m["id"]
+            enqueue(live, sheet, cue, now, direct=True)
+            if radio["queue"] and radio["queue"][0]["cue"] == cue:
+                item = radio["queue"][0]
+                item["programme"] = m["id"]
+                item["scheduled"] = m["at"]
+                if m["audio"]:
+                    item["expires"] = now + 2
 
 
 def ready(state, now):

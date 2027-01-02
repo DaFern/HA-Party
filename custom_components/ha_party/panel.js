@@ -50,7 +50,8 @@ const example = type => {
     case "New Year’s Eve":
       return { name: type, activities: [activity("Buffet", 30, 20), activity("Karaoke", 45, 20),
         activity("Predictions", 15, 10)], moments: [
-        { name: "Gather for the countdown", time: "23:55" }, { name: "Happy New Year!", time: "00:00" },
+        { name: "Happy New Year!", time: "00:00", trigger:"clock", auto:true,
+          remind:5, display:10, message:"Happy New Year!", duration:30 },
       ] };
     default:
       return { name: "", activities: [], moments: [] };
@@ -174,9 +175,14 @@ class PartyPanel extends HTMLElement {
     this.dj = new DJ(this);
     this.music = new MusicPanel(this);
     this.games = new GamePanel(this);
+    this.rooms = new RoomPanel(this);
     this.menu = this.shadowRoot.querySelector("ha-menu-button");
     this.body.addEventListener("click", event => {
       const target = event.target.closest("button[data-action]");
+      if (target?.dataset.action.startsWith("room_")) {
+        if (!this.busy) this.rooms.action(target.dataset);
+        return;
+      }
       if (target?.dataset.action.startsWith("game_")) {
         if (!this.busy) this.games.action(target.dataset);
         return;
@@ -277,6 +283,7 @@ class PartyPanel extends HTMLElement {
   resetPrivate() {
     this.music.reset();
     this.games.reset();
+    this.rooms.reset();
     this.draft = this.tonight = this.directory = this.editing = null;
     this.history = [];
     this.names = this.group = "";
@@ -309,16 +316,19 @@ class PartyPanel extends HTMLElement {
     if (before?.session !== state?.live?.session) {
       this.directory = null;
       this.music.reset();
+      this.rooms.reset();
     }
     this.state = state;
     this.games.receive(state);
     if (state) this.offset = state.now - Date.now() / 1000;
     this.dj.receive(before, state);
     if (state?.admin && before?.music && state.live?.music &&
-        previousRevision === state.revision && before.session === state.live.session && !this.busy) {
+        previousRevision === state.revision && before.session === state.live.session && !this.busy &&
+        JSON.stringify(this.rooms.lastEffects) === JSON.stringify(state.effects)) {
       if (!this.draft) this.music.refresh();
       return;
     }
+    this.rooms.lastEffects = state?.effects;
     if (this.draft && !this.busy && state && this.draftRevision !== state.revision) {
       // Timer and moment updates don't invalidate an activity-only draft.
       const live = state.live;
@@ -402,6 +412,7 @@ class PartyPanel extends HTMLElement {
     const row = source ? { ...structuredClone(source), name: uniqueName(source.name, rows) } :
       activity("", minutes, short, priority);
     delete row.id;
+    row.ref = `new-${++this.rooms.serial}`;
     rows.splice(at, 0, row);
     this.picking = false;
     this.openRow = at;
@@ -477,6 +488,7 @@ class PartyPanel extends HTMLElement {
         this.draft.defaults ??= { ...defaults };
         this.draft.guests ??= [];
         this.draft.music ??= { mode: "off" };
+        this.draft.activities.forEach(a => a.ref = a.id || `new-${++this.rooms.serial}`);
         this.music.reset();
         this.names = this.group = "";
         this.directory = null;
@@ -502,6 +514,7 @@ class PartyPanel extends HTMLElement {
         break;
       case "preview":
         if (!this.preview && !this.body.querySelector("form").reportValidity()) return;
+        if (!this.preview) return this.rooms.checkDraft();
         this.preview = !this.preview;
         this.top();
         break;
@@ -535,7 +548,7 @@ class PartyPanel extends HTMLElement {
           return;
         }
         this.remember();
-        this.draft.moments.push({ name: "", time: "" });
+        this.draft.moments.push({ name: "", time: "", trigger:"tap", duration:30 });
         this.render();
         this.focusRow("moments", this.draft.moments.length - 1);
         return;
@@ -551,7 +564,7 @@ class PartyPanel extends HTMLElement {
           op: "edit_tonight", session: this.tonight, activities: this.draft.activities,
         });
         if (this.draft.id && !confirm(`Update saved plan “${this.draft.name}”?\n${this.draft.activities.length} activities · ${this.draft.moments.length} moments\n${this.summary()}`)) return;
-        return this.send({ ...this.draft, op: "save" });
+        return this.send({ ...this.draft, op: "save", moments:this.rooms.moments() });
       case "undo_lineup":
         return this.send({ op: action, session: live.session });
       case "save_as": {
@@ -564,8 +577,7 @@ class PartyPanel extends HTMLElement {
         if (confirm(`Delete the saved party “${plan.name}” and all its recordings?`)) this.send({ op: "delete", id });
         return;
       case "start":
-        if (confirm(`Start “${plan.name}” now?\n${this.music.summary(plan)}`)) this.send({ op: "start", id, pace: this.pace });
-        return;
+        return this.rooms.start(id, plan);
       case "pace":
         if (live) return this.send({ op: "pace" });
         this.pace = this.pace === "short" ? "normal" : "short";
@@ -587,6 +599,7 @@ class PartyPanel extends HTMLElement {
     this.render();
   }
   updateDraft(field) {
+    if (field.dataset.fx) return this.rooms.edit(field);
     if (field.dataset.game) return this.games.edit(field);
     if (field.dataset.music) return this.music.edit(field);
     if (field.dataset.level || field.dataset.joinLevel) {
@@ -629,7 +642,7 @@ class PartyPanel extends HTMLElement {
     }
     const live = this.state.live;
     const cohost = this.state.admin === false;
-    this.body.innerHTML = this.dj.sheet ? this.dj.studio() : this.draft ? this.picking ? this.picker() :
+    this.body.innerHTML = this.rooms.draft ? this.rooms.editor() : this.dj.sheet ? this.dj.studio() : this.draft ? this.picking ? this.picker() :
       this.preview ? this.previewPlan() : this.editor() :
       (live ? this.host(live) : cohost ? "<section>Waiting for the party to start.</section>" : this.library()) +
       (cohost ? "" : this.hostSettings());
@@ -650,7 +663,8 @@ class PartyPanel extends HTMLElement {
     this.games.capacity();
     this.body.querySelector("form")?.addEventListener("submit", e => {
       e.preventDefault();
-      this.clickAction({ action: "save" });
+      if (this.rooms.draft) this.rooms.action({action:"room_save"});
+      else this.clickAction({ action: "save" });
     });
     this.updateTime();
   }
@@ -667,14 +681,14 @@ class PartyPanel extends HTMLElement {
       ${plans.map(([id, plan]) => {
         const param = `data-id="${id}"`;
         return `<section class="space"><h3>${escapeText(plan.name)}</h3>
-          <p class="hint">${plan.activities.length} activities · ${plan.moments.length} scheduled moments · ${plan.guests?.length || 0} guests</p>
+          <p class="hint">${plan.activities.length} activities · ${plan.moments.length} moments · ${plan.guests?.length || 0} guests</p>
           <p class="hint">${escapeText(this.music.summary(plan))}</p>
           <div class="row space">${button("start", "Start party", "primary grow", param)}
           ${button("edit", "Edit", "", param)}${button("duplicate", "Duplicate", "", param)}
           ${button("dj_open", `${icon("microphone")} DJ studio`, "", param)}
           ${button("delete", "Delete", "plain danger", param)}</div></section>`;
       }).join("") || '<p class="hint space">Save a party above to host it as often as you like.</p>'}
-      ${this.games.library()}`;
+      ${this.rooms.standby()}${this.games.library()}`;
   }
   hostSettings() {
     if (!this.directory) return button("hosts", "Co-hosts & notifications", "plain space");
@@ -755,7 +769,7 @@ class PartyPanel extends HTMLElement {
         ${button("cancel_welcome", "Cancel welcome", "", `data-id="${id}"`)}</div>`).join("")}</section>` : ""}`;
   }
   decisions(live) {
-    return (live.prompts || []).map(p => {
+    return (live.prompts || []).filter(p => !p.cue).map(p => {
       const who = p.ids.map(id => live.guests[id].name).join(" & ");
       const title = who ? `${who} · ${p.kind === "suggestion" ? "Here?" : "Checked in"}` :
         p.kind === "warning" ? "Five minutes left" : "Time’s up";
@@ -795,7 +809,7 @@ class PartyPanel extends HTMLElement {
       timeZone: this.ha.config.time_zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
     }).format(new Date((Date.now() / 1000 + this.offset) * 1000));
     const minutes = clock => Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3, 5));
-    const moments = plan.moments.map(m => ({
+    const moments = plan.moments.filter(m => m.time && (!m.trigger || m.trigger === "clock")).map(m => ({
       ...m, inMinutes: (minutes(m.time) - minutes(time) + 1440) % 1440, status: "pending",
     })).sort((a, b) => a.inMinutes - b.inMinutes);
     const { required, extra } = totals(plan.activities, pace, plan.defaults.gap);
@@ -807,6 +821,7 @@ class PartyPanel extends HTMLElement {
       ${clashes.map(m => `<p class="warning space">${m.time} · ${escapeText(m.name)} falls within
         ${m.inMinutes < required ? "must-play time. Try a shorter line-up or take a break for this moment." :
           "the full line-up. Consider moving an optional game until afterwards."}</p>`).join("")}</section>
+      ${this.rooms.preview(plan)}
       <div inert>${this.host({ activities: rows, status: rows.map(row => row.priority), moments, pace }, plan)}</div>
       <div class="row footer">${button("preview", "Back to editor", "primary")}</div>`;
   }
@@ -841,17 +856,19 @@ class PartyPanel extends HTMLElement {
             `<p class="hint info" ${this.openRow === i ? "hidden" : ""}>${item.minutes || "–"} / ${item.short || "–"} min · ${item.priority === "must" ? "Must play" : "Optional"}</p>
             <div class="options" ${this.openRow === i ? "" : "hidden"}>${this.lengths(item)}
             ${this.games.settings(item)}
+            ${this.rooms.activity(item)}
             ${edit.music?.mode !== "off" && item.game?.kind !== "music" ? `<label class="space">Sound<select name="sound">
               ${this.music.options({keep:"Keep music",speak:"Speak over music",pause:"Pause for activity"}, item.sound || "keep")}
             </select></label>` : ""}
             ${button("reset", "Use party defaults", "plain", attr)}</div>`}` :
-          `<label class="space">Local time<input required type="time" name="time" value="${escapeText(item.time)}"></label>`}
+          this.rooms.moment(item)}
         </div>`;
     }).join("");
     return `<form><section><h1>${this.tonight ? "Edit tonight" : edit.id ? "Edit party" : "New party"}</h1>
       ${this.tonight ? `<p class="hint">This run only. The timer and scheduled moments continue.</p>
         <div class="timer"></div>` :
         `<label class="space">Party name<input name="name" maxlength="64" required value="${escapeText(edit.name)}"></label>
+        ${this.rooms.look(edit.look,"Party look")}
         <details id="defaults" class="defaults"><summary>Party defaults</summary>
           <p class="hint">For new custom timers and “Use party defaults”.</p>${this.lengths(edit.defaults)}
           <label class="space">Changeover (min, for planning)<input required type="number" name="gap" min="0" max="60" value="${edit.defaults.gap}"></label>
@@ -862,8 +879,10 @@ class PartyPanel extends HTMLElement {
       ${button("add", "+ Add activity", "", `data-section="activities" ${edit.activities.length >= 40 ? "disabled" : ""}`)}</div>
       <p class="hint">Drag or use the arrows. Times show Normal / Short.</p>
       ${rows("activities")}</section>
-      ${this.tonight ? "" : `${this.guestEditor()}<section><h2>Scheduled moments</h2>
-      <p class="hint">Panel reminders and Home Assistant events, once at the next occurrence. The current minute counts. Times use ${escapeText(this.ha.config.time_zone)}, including after midnight.</p>
+      ${this.tonight ? "" : `${this.guestEditor()}<section><h2>Special moments</h2>
+      <p class="hint">Run once. Clock times use ${escapeText(this.ha.config.time_zone)}. Check the actual date at Start.</p>
+      <div class="row space">${["Cake","Toast","Countdown"].map(name =>
+        button("room_recipe",`+ ${name}`,"",`data-id="${name}"`)).join("")}</div>
       ${rows("moments")}${button("add", "+ Add moment", "space", `data-section="moments" ${edit.moments.length >= 40 ? "disabled" : ""}`)}</section>`}
       <div class="row footer">${button("cancel", "Cancel")}
         ${button("undo", "Undo", "", this.history.length ? "" : "disabled")}
@@ -876,18 +895,18 @@ class PartyPanel extends HTMLElement {
         <h1>${escapeText(live.current?.name || "Socialising")}</h1>
         ${live.current ? '<div class="timer"></div>' : ""}</section>
         ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
-        ${this.games.live(live)}${this.decisions(live)}${this.roster(live)}`;
+        ${this.rooms.live(live)}${this.games.live(live)}${this.decisions(live)}${this.roster(live)}`;
     }
     const plan = previewPlan || this.state.plans[live.plan];
     if (!live.activities) return "<p>Preparing the line-up…</p>";
     const current = live.current;
-    const timerPrompt = live.prompts?.some(p => !p.ids.length);
+    const timerPrompt = live.prompts?.some(p => !p.ids.length && !p.cue);
     const minutes = row => live.pace === "short" ? row.short : row.minutes;
     const labels = { playing: "Playing", must: "Must play", optional: "Optional", skipped: "Skipped", done: "Done" };
     const remaining = live.activities.filter(row => ["optional", "must"].includes(live.status[row.id]));
     const { count, required } = totals(remaining, live.pace, plan.defaults.gap);
-    const next = live.moments.find(m => m.status === "pending");
-    const last = live.moments.filter(m => m.status === "fired").at(-1);
+    const next = live.moments.find(m => !m.trigger && m.status === "pending");
+    const last = live.moments.filter(m => !m.trigger && m.status === "fired").at(-1);
     const notice = current?.over ? "Time’s up. Keep playing or finish?" :
       current?.warned && current.due ? "Less than five minutes left" : "";
     return `<section class="hero"><div class="eyebrow">${previewPlan ? "Preview" : "Live"} · ${escapeText(plan.name)}</div>
@@ -899,6 +918,7 @@ class PartyPanel extends HTMLElement {
       ${next ? `<p class="space">Next · ${next.time} · ${escapeText(next.name)}</p>` : ""}
       </section>
       ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
+      ${previewPlan ? "" : this.rooms.live(live)}
       ${this.decisions(live)}
       ${previewPlan ? "" : this.games.live(live)}
       ${live.music && !previewPlan ? this.music.live(live.music) : ""}
@@ -915,7 +935,7 @@ class PartyPanel extends HTMLElement {
       ${previewPlan ? "" : `<div class="row space">${button("tonight", "Edit tonight")}
         ${live.undo ? button("undo_lineup", "Undo line-up edit") : ""}</div>`}
       <details id="priorities" class="space"><summary>Schedule & priorities</summary>
-      ${live.moments.map(m => `<div class="list row"><b>${m.time}</b><span>${escapeText(m.name)}</span>
+      ${live.moments.filter(m => !m.trigger).map(m => `<div class="list row"><b>${m.time}</b><span>${escapeText(m.name)}</span>
         <small>${({ pending: "Upcoming", fired: "Called", missed: "Missed" })[m.status]}</small></div>`).join("")}
       ${live.activities.map(row => `<div class="row list"><span>${escapeText(row.name)}</span>
         ${["done","playing"].includes(live.status[row.id]) ? labels[live.status[row.id]] :
@@ -926,6 +946,7 @@ class PartyPanel extends HTMLElement {
       ${previewPlan ? "" : button("end", "End party", "danger")}`;
   }
   updateTime() {
+    this.rooms.clock();
     this.games.clock();
     const timer = this.body.querySelector(".timer");
     if (!timer || !this.state?.live?.current) return;
@@ -1736,6 +1757,336 @@ class GamePanel {
         if (!live && p.state) p.render();
       }
     }
+  }
+}
+
+class RoomPanel {
+  constructor(panel) {
+    this.p = panel;
+    this.serial = 0;
+    this.reset();
+  }
+  reset() {
+    this.draft = this.selected = this.lastEffects = this.report = null;
+    this.epoch = Symbol();
+  }
+  async call(op, fields = {}) {
+    const p = this.p, epoch = this.epoch;
+    const result = await p.ha.callWS({type:"ha_party/rooms",
+      command:{op, revision:this.draft ? this.revision : p.state.revision, ...fields}});
+    if (!p.state?.admin || this.epoch !== epoch) throw Error("Party changed.");
+    return result;
+  }
+  async start(id, plan) {
+    const p = this.p, revision = p.state.revision;
+    try {
+      const {timeline, warnings, schedule} = await this.call("check", {plan:id});
+      if (p.state.revision !== revision || p.busy || p.draft) return p.error("Review the latest plan first.");
+      const lines = [`Start “${plan.name}” now?`,p.music.summary(plan), ...timeline,
+        ...warnings.map(w => `⚠ ${w}`)];
+      if (confirm(lines.join("\n"))) return p.send({op:"start", id, pace:p.pace, schedule});
+    } catch (err) { p.error(err.message || "Couldn't check the schedule."); }
+  }
+  moments() {
+    const {activities,moments} = this.p.draft;
+    return moments.map(m => ["start","finish"].includes(m.trigger) ?
+      {...m, index:activities.findIndex(a => a.ref === m.activity)} : m);
+  }
+  async checkDraft() {
+    const p = this.p, {id,name,activities} = p.draft;
+    p.busy = p.body.inert = true;
+    try {
+      this.report = await this.call("preview", {draft:{id,name,activities,look:p.draft.look,moments:this.moments()}});
+      p.preview = true;
+      p.top();
+      p.render();
+    } catch (err) { p.error(err.message || "Check the timeline."); }
+    finally { p.busy = p.body.inert = false; }
+  }
+  parts(item) {
+    if (!Object.keys(this.p.state.rooms?.looks || {}).length) return "";
+    return ["lights","inputs"].map(part => `<label class="space"><input type="checkbox" name="omit_${part}"
+      ${item[`omit_${part}`] ? "checked" : ""}> Skip ${part === "lights" ? "lights" : "TV & receiver inputs"} in this look</label>`).join("");
+  }
+  look(value, label="Look") {
+    const looks = this.p.state.rooms?.looks || {};
+    if (!value && !Object.keys(looks).length) return "";
+    return `<label class="space">${label}<select name="look">${this.p.music.options({
+      "":"No extra changes", ...Object.fromEntries(Object.keys(looks).map(k => [k,k]))},value || "")}</select></label>`;
+  }
+  activity(a) {
+    return `${this.look(a.look)}${this.parts(a)}<label class="space">Guest screen · optional message
+      <input name="message" maxlength="160" value="${escapeText(a.message || "")}"></label>
+      ${a.game && a.game.kind !== "board" ? `<label class="space"><input type="checkbox" name="question"
+        ${a.question ? "checked" : ""}> Show question on guest screen</label>` : ""}`;
+  }
+  moment(m) {
+    const p = this.p, timed = !m.trigger || m.trigger === "clock";
+    const n = (key, label, max) => `<label class="space">${label}<input type="number" required min="0"
+      max="${max}" name="${key}" value="${m[key] ?? 0}"></label>`;
+    const tick = (key,label) => `<label class="space"><input type="checkbox" data-fx="${key}"
+      ${m[key] ? "checked" : ""}> ${label}</label>`;
+    return `<label class="space">When<select data-fx="trigger">${p.music.options({
+      simple:"Simple scheduled reminder", tap:"When I tap",clock:"At a local time",
+      start:"When an activity starts", finish:"When an activity finishes"},m.trigger || "simple")}</select></label>
+      ${timed ? `<label class="space">Local time<input required type="time" name="time" value="${escapeText(m.time)}"></label>` : ""}
+      ${!m.trigger ? "" : `${!timed && m.trigger !== "tap" ? `<label class="space">Activity<select required name="activity">
+        ${p.music.options({"":"Choose an activity", ...Object.fromEntries(p.draft.activities.map(a => [a.ref,a.name]))},m.activity)}</select></label>` : ""}
+      ${m.trigger === "tap" ? "" : `<label class="space">On cue<select data-fx="auto">${p.music.options({
+        ask:"Ask me first",run:"Run on time"},m.auto ? "run" : "ask")}</select></label>`}
+      ${timed ? n("remind","Remind hosts (minutes before)",120) : ""}
+      ${this.look(m.look)}${this.parts(m)}<label class="space">Guest screen · optional message
+        <input maxlength="160" name="message" value="${escapeText(m.message || "")}"></label>
+      ${tick("speak","Cue published DJ recording")}
+      ${timed && m.auto ? `<div class="grid">${n("display","Display countdown (sec before)",120)}
+        ${Object.keys(p.state.rooms?.looks || {}).length ? n("route","Switch inputs (sec before countdown)",120) : ""}
+        ${m.speak ? n("audio","DJ lead (sec before)",50) : ""}</div>` : ""}
+      ${n("duration","Restore after (seconds · 0 for manual stop)",3600)}`}`;
+  }
+  preview(plan) {
+    const report = this.report;
+    const summary = report && (report.timeline.length || report.warnings.length) ?
+      `<section><h2>Local schedule</h2>${report.timeline.map(t=>`<p>${escapeText(t)}</p>`).join("")}
+       ${report.warnings.map(w=>`<p class="warning">${escapeText(w)}</p>`).join("")}</section>` : "";
+    return summary + plan.moments.map(m => {
+      const trigger = m.trigger === "tap" ? "When I tap" : m.time ||
+        `${plan.activities.find(a => a.ref === m.activity)?.name || "Choose activity"} · ${m.trigger}`;
+      const targets = Object.keys(this.p.state.rooms?.looks?.[m.look] || {});
+      const lights = !m.omit_lights && targets.some(k=>k.startsWith("light."));
+      const inputs = !m.omit_inputs && targets.some(k=>k.startsWith("media_player."));
+      const auto = m.trigger === "clock" && m.auto;
+      const early = auto && inputs && m.route;
+      const before = [[m.remind * 60, "remind hosts"], [early && (m.display || 0) + early, "switch inputs"],
+        [auto && m.display,"countdown"],[auto && m.speak && m.audio,"DJ"]]
+        .filter(([t])=>m.trigger === "clock" && t > 0).sort(([a],[b])=>b-a)
+        .map(([t,label])=>`${t%60 ? `${t}s` : `${t/60} min`} before: ${label}`);
+      const steps = [...before,
+        m.trigger && !m.auto && m.trigger !== "tap" && "Ask hosts",
+        lights && `${m.look} lights`, inputs && !early && `${m.look} inputs`,
+        m.message, m.speak && !(auto && m.audio) && "DJ",
+        m.trigger && (m.duration ? `Restore after ${m.duration}s` : "Restore on stop")];
+      return `<section><div class="eyebrow">${escapeText(trigger)}</div><h3>${escapeText(m.name)}</h3>
+        <p class="space">${escapeText(steps.filter(Boolean).join(" → ") || "Reminder")}</p></section>`;
+    }).join("");
+  }
+  edit(field) {
+    const p = this.p, key = field.dataset.fx, id = field.dataset.id;
+    if (!this.draft) {
+      const m = p.draft.moments[field.closest(".editRow").dataset.index];
+      p.remember();
+      if (key === "trigger" && field.value === "simple") {
+        const {name,time,id} = m;
+        p.draft.moments[field.closest(".editRow").dataset.index] = {name,time,id};
+      } else {
+        m.duration ??= 30;
+        m[key] = key === "auto" ? field.value === "run" : key === "speak" ? field.checked : field.value;
+        if (key === "trigger" && m.trigger !== "clock") m.time = "";
+      }
+      return p.render();
+    }
+    const {devices, looks} = this.draft;
+    const row = looks[this.selected];
+    if (key === "select") this.selected = field.value;
+    else if (key === "enabled") {
+      if (field.checked) row[id] = {brightness:devices[id].limit};
+      else delete row[id];
+    } else if (key === "source") {
+      if (field.value) row[id] = {source:field.value};
+      else delete row[id];
+    } else {
+      const dest = ["brightness","color_temp_kelvin"].includes(key) ? row[id] : devices[id];
+      if (key === "color_temp_kelvin" && !field.value) delete dest[key];
+      else dest[key] = field.type === "number" ? field.valueAsNumber :
+        field.type === "checkbox" ? field.checked : field.value;
+      if (key !== "fixed") return;
+    }
+    p.render();
+  }
+  options(domain) {
+    return this.p.music.options(Object.fromEntries(Object.entries(this.p.ha.states)
+      .filter(([id,s]) => domain.includes(id.split(".")[0]) && !s.attributes?.mass_player_type)
+      .map(([id,s]) => [id, `${s.attributes?.friendly_name || id} · ${id}`])), "");
+  }
+  editor() {
+    const {devices, looks} = this.draft, look = looks[this.selected];
+    const rows = Object.entries(devices);
+    const label = (key, title, id, value, attrs="maxlength='64'") =>
+      `<label class="space">${title}<input data-fx="${key}" data-id="${id}" value="${escapeText(value ?? "")}" ${attrs}></label>`;
+    const num = 'type="number" min="1" max="255" required';
+    return `<form><section><h1>Rooms & looks</h1><p class="hint space">Shared by every plan. Add individual lights and powered TVs or receivers. Leave everything else alone.</p>
+      <select class="space" id="device-choice"><option value="">Choose a device</option>${this.options(["light","media_player"])}</select>
+      ${button("room_add","Add device","space")}
+      ${rows.map(([id,d]) => `<details class="space" id="map-${id}"><summary>${escapeText(d.name || id)}</summary>
+        <p class="hint">${id}</p>${label("room","Room",id,d.room)}${label("name","Friendly name",id,d.name)}
+        ${id.startsWith("light.") ? `${label("limit",d.fixed ? "Fixed level /255" : "Maximum /255",id,d.limit,num)}
+          <label class="space"><input type="checkbox" data-id="${id}" data-fx="fixed" ${d.fixed ? "checked" : ""}> Always use this level</label>` : ""}
+        ${button("room_unmap","Remove device","plain danger",`data-id="${id}"`)}</details>`).join("")}</section>
+      <section><h2>Steady looks</h2><p class="hint">Choose a look to edit. No flashing. Fixed levels and limits take priority, including during restore.</p>
+      <select class="space" data-fx="select">${this.p.music.options(Object.fromEntries(Object.keys(looks).map(k=>[k,k])),this.selected)}</select>
+      <div class="row space">${button("room_new","New look")}${look ? button("room_delete","Delete look","plain danger") : ""}</div>
+      ${look ? `${rows.map(([id,d]) => {
+        const v = look[id], a = this.p.ha.states[id]?.attributes || {};
+        const heading = escapeText([d.room,d.name || id].filter(Boolean).join(" · "));
+        return `<div class="list"><h3>${heading}</h3>${id.startsWith("light.") ?
+          `<label class="space"><input type="checkbox" data-fx="enabled" data-id="${id}" ${v ? "checked" : ""}> ${v ? "Apply light" : "Leave alone"}</label>
+          ${v ? `${d.fixed ? `<p>Fixed · ${d.limit}/255</p>` : label("brightness","Brightness /255",id,v.brightness,num)}
+          ${a.supported_color_modes?.includes("color_temp") || v.color_temp_kelvin ?
+            label("color_temp_kelvin","White temperature (K, optional)",id,v.color_temp_kelvin,'type="number" min="1000" max="10000"') : ""}` : ""}` :
+          `<label>Input or app<select data-fx="source" data-id="${id}">
+          ${this.p.music.options({"":"Leave alone", ...Object.fromEntries([...(a.source_list || []),v?.source].filter(Boolean).map(k=>[k,k]))},v?.source || "")}</select></label>`}</div>`;
+      }).join("")}
+      <details id="scene"><summary>Copy steady lights from a scene</summary>
+        <p class="hint">Save device mappings first. Only inspectable white lights are supported. Preview the copied values before saving.</p>
+        <select id="scene-choice">${this.options(["scene"])}</select>${button("room_scene","Copy lights","space")}</details>` : ""}</section>
+      <div class="row footer">${button("room_cancel","Cancel")}${button("room_save","Save rooms","primary")}</div></form>`;
+  }
+  status() {
+    const e = this.p.state.effects;
+    if (!e) return "";
+    return `${e.busy ? '<p role="status">Checking room changes…</p>' : ""}
+      ${e.manual?.length ? `<p class="hint">Left as adjusted: ${escapeText(e.manual.join(", "))}</p>` : ""}
+      ${Object.entries(e.failures || {}).map(([id, reason]) =>
+        `<section class="warning">${escapeText(id)} · ${escapeText(reason)}
+        <div class="row space">${button("room_retry","Retry this device","",`data-id="${id}"`)}
+        ${button("room_release","Leave alone","plain",`data-id="${id}"`)}</div></section>`).join("")}`;
+  }
+  standby() {
+    const testing = this.p.state.effects?.testing;
+    return `${this.status()}<details class="space" id="room-setup" ${testing ? "open" : ""}><summary>Rooms, looks & rehearsal</summary>
+      ${testing ? `<p>Testing · restores automatically after 15 seconds</p>
+        <div class="row space">${button("room_screen","Guest screen link")}${button("room_stop_test","Stop & restore","danger")}</div>` :
+      `${button("room_open","Set up rooms","space")}
+      <label class="space">Test a saved look and a short countdown<select id="test-look">
+        ${this.p.music.options({"":"Screen only", ...Object.fromEntries(Object.keys(this.p.state.rooms?.looks || {}).map(k=>[k,k]))},"")}</select></label>
+      <div class="row space">${button("room_test_screen","Prepare rehearsal screen")}
+      ${button("room_test","Rehearse in room")}</div>`}</details>`;
+  }
+  date(at) {
+    return new Date(at * 1000).toLocaleString("en-GB",{timeZone:this.p.ha.config.time_zone,
+      dateStyle:"medium",timeStyle:"short"});
+  }
+  live(live) {
+    const p = this.p, e = p.state.effects;
+    const rank = m => m.status === "running" ? 0 : m.showing || m.routing || m.status === "held" ||
+      live.prompts?.some(item => item.cue === m.id) ? 1 : m.status === "pending" ? 2 : 3;
+    const active = (live.cues || []).filter(m => !["skipped","stopped","fired"].includes(m.status))
+      .sort((a,b) => rank(a) - rank(b));
+    const cards = active.map(m => {
+      const prompt = live.prompts?.find(item => item.cue === m.id);
+      const b = (action,label,style="") => button("room_cue",label,style,`data-id="${m.id}" data-choice="${action}"`);
+      const status = ({held:"On hold",pending:m.showing ? "Counting down" : m.routing ? "Input lead-in" :
+        prompt ? "Coming up" : "Scheduled",ready:"Ready",waiting:"Waiting for activity",
+        running:"Running",missed:"Missed · choose a new time"})[m.status];
+      return `<section role="status" ${prompt ? `tabindex="-1" id="decision-${prompt.id}"` : ""}>
+        <div class="eyebrow">${status}${m.at ? ` · ${this.date(m.at)}` : ""}</div>
+        <h3>${escapeText(m.name)} ${m.showing ? `<span data-count="${m.at}"></span>` : ""}</h3>
+        <div class="row space">${m.status === "running" ? b("stop","Stop & restore","danger grow") :
+          `${m.status === "missed" ? "" : (m.status === "held" ? "" : b("hold","Hold")) +
+            b("go","Go now","primary") + b("skip","Skip")}${b("reschedule","Reschedule")}`}</div></section>`;
+    });
+    const tools = p.state.admin ? `${this.status()}<details id="live-rooms"><summary>Room controls & guest screen</summary>
+      <div class="row space">${button("room_screen","Guest screen link")}
+      ${e?.stopped ? button("room_resume","Resume room changes") : button("room_restore","Stop room changes & restore","danger")}</div></details>` : "";
+    const split = Math.max(1,active.filter(m => rank(m) < 2).length);
+    return cards.slice(0,split).join("") + (cards.length > split ?
+      `<details id="more-cues"><summary>More moments · ${cards.length-split}</summary>${cards.slice(split).join("")}</details>` : "") +
+      (e?.stopped ? "<p class='warning'>Automatic room changes paused.</p>" : "") + tools;
+  }
+  clock() {
+    for (const el of this.p.body.querySelectorAll("[data-count]")) {
+      el.textContent = Math.max(0,Number(el.dataset.count) - Math.floor(Date.now()/1000 + this.p.offset));
+    }
+  }
+  async action({action,id,choice}) {
+    const p = this.p, op = action.slice(5), live = p.state.live;
+    p.error("");
+    if (op === "cue") {
+      const cmd = {op:"cue",action:choice,session:live.session,cue:id};
+      if (choice === "reschedule") {
+        const m = live.cues.find(m=>m.id===id);
+        cmd.time = prompt("Next local time (HH:MM)",m.time || "00:00");
+        if (!cmd.time) return;
+        const revision = p.state.revision;
+        try {
+          const result = await p.ha.callWS({type:"ha_party/check_time",command:{...cmd,revision}});
+          if (p.state?.revision !== revision || p.state.live?.session !== cmd.session) return p.error("Check the latest schedule.");
+          cmd.at = result.at;
+          if (!confirm([`Use ${this.date(cmd.at)}? ${m.auto ? "Runs automatically." : "Ask first."}`,
+            ...result.warnings].join("\n"))) return;
+        } catch (err) { return p.error(err.message || "Check the new time."); }
+      }
+      return p.send(cmd);
+    }
+    if (!p.state.admin) return;
+    const get = selector => p.body.querySelector(selector);
+    try {
+      if (op === "recipe") {
+        if (p.draft.moments.length >= 40) throw Error("Up to 40 moments.");
+        p.remember();
+        const countdown = id === "Countdown";
+        p.draft.moments.push({name:id === "Cake" ? "Cake time" : id, trigger:countdown ? "clock" : "tap",
+          time:countdown ? "00:00" : "", duration:30, auto:countdown, remind:countdown ? 5 : 0,
+          display:countdown ? 10 : 0, message:countdown ? "Happy New Year!" : id === "Cake" ? "Happy birthday!" : "Cheers!"});
+        p.render();
+        return p.focusRow("moments",p.draft.moments.length-1);
+      }
+      if (op === "open") {
+        this.revision = p.state.revision;
+        this.draft = structuredClone(p.state.rooms || {devices:{},looks:{}});
+        const looks = this.draft.looks;
+        if (!Object.keys(looks).length) for (const k of ["Welcome","Dinner","Game on","Dance floor","Wind down"]) looks[k] = {};
+        this.selected = Object.keys(looks)[0];
+        p.top();
+      } else if (op === "cancel") this.reset();
+      else if (op === "add") {
+        const entity = get("#device-choice").value;
+        if (!entity) return;
+        this.draft.devices[entity] ??= {name:p.ha.states[entity].attributes.friendly_name || entity,
+          room:"",limit:255,fixed:false};
+        p.render();
+        const details = p.shadowRoot.getElementById(`map-${entity}`);
+        details.open = true;
+        return details.scrollIntoView({block:"nearest"});
+      } else if (op === "unmap") {
+        if (!confirm("Remove this device from all looks?")) return;
+        delete this.draft.devices[id];
+        for (const look of Object.values(this.draft.looks)) delete look[id];
+      } else if (op === "new") {
+        const key = prompt("Name this look")?.trim();
+        if (!key) return;
+        if (key in this.draft.looks) throw Error("Choose a different name.");
+        this.draft.looks[this.selected=key] = {};
+      } else if (op === "delete") {
+        delete this.draft.looks[this.selected];
+        this.selected = Object.keys(this.draft.looks)[0];
+      } else if (op === "scene") {
+        const values = await this.call("scene",{scene:get("#scene-choice").value});
+        Object.assign(this.draft.looks[this.selected], values);
+      } else if (op === "save") {
+        if (!get("form").reportValidity()) return;
+        const result = await this.call("save",{rooms:this.draft});
+        this.reset();
+        if (result.revision >= p.state.revision) p.receive(result);
+      } else if (op === "test") {
+        const look = get("#test-look").value, revision = p.state.revision;
+        const {devices} = await this.call("test",{look});
+        if (!confirm(`Run a 15-second rehearsal and restore?\nGuest screen countdown\n${devices.join("\n")}`)) return;
+        await this.call("test",{look,confirm:devices,revision});
+      } else if (op === "screen" || op === "test_screen") {
+        const {key} = await this.call(op);
+        prompt(op === "test_screen" ? "Open this test-only link before starting rehearsal." :
+          "Open this read-only link on a guest browser for this session. Copy again after refresh.",
+          `${location.origin}/api/ha_party/screen#${key}`);
+        return;
+      } else if (op === "restore") {
+        if (confirm("Stop automatic room changes for tonight and restore controlled devices?"))
+          await this.call(op,{session:live.session});
+      } else if (op === "resume") {
+        if (confirm("Apply the current looks using the room’s present settings as a new baseline?"))
+          await this.call(op,{session:live.session});
+      } else if (["retry","release","stop_test"].includes(op)) await this.call(op,{entity:id});
+      p.render();
+    } catch (err) { p.error(err.message || "Check room settings."); }
   }
 }
 

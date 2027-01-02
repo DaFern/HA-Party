@@ -90,8 +90,10 @@ def proposals(plan, config):
     yield "link", "Free-play link", "Station ID", f"You're listening to {show}. Enjoy the music!"
     yield "link2", "Free-play link", "Requests", "Got a favourite? Put in a request."
     for moment in plan["moments"]:
+        if not moment.get("speak", True):
+            continue
         yield "moment-" + moment["id"], "Special moment", (
-            f"{moment['time']} · {moment['name']}"
+            f"{moment['time'] or moment.get('trigger')} · {moment['name']}"
         ), f"Everyone, it's time for {moment['name']}!"
     yield "closing", "Closing", "Sign off", f"Thanks for joining us on {show}. Have a lovely night!"
 
@@ -110,6 +112,12 @@ def reconcile(plan, old, config):
             elif card["takes"]:
                 card["review"] = True
         cards[key] = card
+    # Muting an optional step is reversible. Keep its existing work privately
+    # until the moment itself is removed; radio eligibility follows the plan.
+    for moment in plan["moments"]:
+        key = "moment-" + moment["id"]
+        if key not in cards and (previous := old.get("cards", {}).get(key)):
+            cards[key] = previous
     return {"profile": config, "cards": cards}
 
 

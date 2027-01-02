@@ -59,6 +59,8 @@ async function run(width) {
   window.prompt = () => "Next weekend";
   panel.hass = {
     states: { "tts.example": {},
+      "light.test": {attributes:{friendly_name:"Lamp",supported_color_modes:["brightness"]}},
+      "media_player.test": {attributes:{friendly_name:"TV",source_list:["Console","TV"]}},
       "media_player.band": { attributes: { friendly_name: "House", mass_player_type: "group",
         group_members: ["media_player.room"] } },
       "media_player.room": { attributes: { friendly_name: "Room <b>one</b>", mass_player_type: "player" } } },
@@ -72,6 +74,24 @@ async function run(width) {
       },
     },
     async callWS({type, command}) {
+      if (type === "ha_party/rooms") {
+        check(command.revision === state.revision, "rooms revision");
+        if (["check","preview"].includes(command.op)) return {timeline:["Midnight"],warnings:[]};
+        if (command.op === "save") {
+          state.rooms = structuredClone(command.rooms);
+          state.revision++;
+          push();
+          return structuredClone(state);
+        }
+        if (command.op === "test") {
+          if (!command.confirm) return {devices:["light.test"]};
+          check(command.confirm[0] === "light.test", "confirmation");
+          state.effects = {testing:true};
+        } else if (command.op === "stop_test") state.effects.testing = false;
+        else throw Error("Unknown room action");
+        push();
+        return {};
+      }
       if (type === "ha_party/library") {
         check(command.revision === state.revision, "library revision");
         if (command.op === "check") return { missing:[2], count:4 };
@@ -117,7 +137,7 @@ async function run(width) {
       if (command.op === "save") {
         const { name, activities, moments, defaults } = command;
         state.plans.sample = {
-          name, moments, defaults, guests: command.guests,
+          name, moments, defaults, guests: command.guests, look:command.look,
           activities: activities.map((a, i) => ({...a, id: `game${i}`})),
         };
       } else if (command.op === "set_host") {
@@ -168,6 +188,9 @@ async function run(width) {
           due: state.now + 600, warned: false, over: false,
         };
         state.live.status[game.id] = "playing";
+      } else if (command.op === "cue") {
+        check(command.session === "run1" && command.cue === "testcue","cue identity");
+        state.live.cues[0].status = {hold:"held",go:"running",stop:"stopped"}[command.action];
       } else if (command.op === "game") {
         check(command.session === "run1" && command.activity === "game0", "bound game");
         const g = state.live.game;
@@ -472,6 +495,49 @@ async function run(width) {
   check(get(".scores strong").textContent === "2" && get("[data-action=game_award]").disabled, "one award");
   await click("game_undo");
   check(get(".scores strong").textContent === "0" && !get("[data-action=game_award]").disabled, "undo point");
+  await click("end");
+  get("#room-setup").open = true;
+  await click("room_open");
+  input("#device-choice","light.test");
+  await click("room_add");
+  input('[data-fx="limit"]',"20");
+  get('[data-fx="fixed"]').click();
+  get('[data-fx="enabled"]').click();
+  input("#device-choice","media_player.test");
+  await click("room_add");
+  input('[data-fx="source"]',"Console");
+  await click("room_save");
+  check(state.rooms.devices["light.test"].fixed && state.rooms.looks.Welcome["media_player.test"].source === "Console","saved devices");
+  get("#room-setup").open = true;
+  input("#test-look","Welcome");
+  await click("room_test");
+  await click("room_stop_test");
+  await click("edit");
+  input('[name="look"]',"Welcome");
+  await click("room_recipe",'[data-id="Countdown"]');
+  const finale = '.editRow[data-section="moments"]:has([name=route])';
+  input(`${finale} [name=look]`,"Welcome");
+  input(`${finale} [name=route]`,"5");
+  get(`${finale} [name=omit_lights]`).click();
+  await click("room_recipe",'[data-id="Cake"]');
+  await click("preview");
+  check(get("#body").textContent.includes("15s before: switch inputs → 10s before: countdown") &&
+    !get("#body").textContent.includes("Welcome lights"), "timeline respects lead and removed step");
+  await click("preview");
+  await click("save");
+  check(last.moments.at(-2).omit_lights && last.moments.at(-2).route === 5,"independent inputs");
+  check(last.moments.at(-1).trigger === "tap" && last.moments.at(-2).time === "00:00","recipe settings");
+  await click("start");
+  state.live.cues = [{id:"testcue",name:"Cake",status:"pending",at:3000}];
+  state.admin = false;
+  state.revision++;
+  push();
+  await click("room_cue",'[data-choice="hold"]');
+  check(get("#body").textContent.includes("On hold") && !get("#live-rooms"),"shared hold");
+  await click("room_cue",'[data-choice="go"]');
+  await click("room_cue",'[data-choice="stop"]');
+  state.admin = true;
+  push();
   await click("end");
 }
 const result = document.querySelector("#result");
