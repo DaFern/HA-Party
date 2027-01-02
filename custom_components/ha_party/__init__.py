@@ -26,7 +26,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import radio, studio
+from . import audio, music, radio, studio
 from .const import DOMAIN, PANEL, TITLE
 from .director import (
     GUEST_OPS,
@@ -61,6 +61,7 @@ class Host:
         self.oneoff = None
         self.cancel = None
         self.closed = False
+        self.music = music.Music(self, lambda: async_dispatcher_send(hass, SIGNAL))
         self.phones = Phones(self)
         self.stop_phone = hass.bus.async_listen("mobile_app_notification_action", self.phones.respond)
         self.stop_presence = None
@@ -101,6 +102,7 @@ class Host:
             view.update({k: live[k] for k in ("plan", "activities", "status", "pace", "moments")})
             view["undo"] = bool(live.get("undo"))
             view["radio"] = radio.view(self.state, stamp)
+            view["music"] = self.music.view()
         return result
 
     @callback
@@ -117,7 +119,7 @@ class Host:
             return
         sources = {g["source"] for g in live["guests"].values() if g["source"]}
         sheet = radio.studio_for(self.state)
-        player = sheet and sheet["profile"]["source"]
+        player = sheet and radio.source(self.state)
         if player:
             sources.add(player)
 
@@ -125,7 +127,7 @@ class Host:
         def changed(event):
             old, new = event.data["old_state"], event.data["new_state"]
             if event.data["entity_id"] == player:
-                if radio.boundary(old, new):
+                if not self.music.active and radio.boundary(old, new):
                     self.hass.async_create_task(self.track_changed(session))
                 return
             if (old and new and old.state not in ("on", "home", "unknown", "unavailable")
@@ -177,6 +179,7 @@ class Host:
         if await self.store.async_load() != candidate:
             raise OSError("Could not verify party state")
         previous, self.state = self.state, candidate
+        self.music.sync(previous["live"])
         async_dispatcher_send(self.hass, SIGNAL)
         for event in events:
             self.hass.bus.async_fire(f"{DOMAIN}_event", event)
@@ -197,6 +200,7 @@ class Host:
             clip = None
             if user is not None:
                 if (not self.allowed(user) or op in ("suggest", "dj_boundary")
+                        or (op in ("dj_claim", "dj_done") and radio.output(self.state))
                         or (not user.is_admin and op not in (*GUEST_OPS, "answer"))):
                     raise PermissionError
                 if phone is not None and (
@@ -244,10 +248,11 @@ class Host:
                     studio.sync_plans(self.state, candidate, command)
             if op not in radio.LIVE_OPS:
                 radio.update(self.state, candidate, events, stamp)
-            if sheet := radio.studio_for(candidate):
-                source = sheet["profile"]["source"]
+            if radio.studio_for(candidate):
+                source = radio.source(candidate)
                 queue = candidate["live"]["radio"]["queue"]
-                if source and queue and self.hass.states.is_state(source, "idle"):
+                if source and queue and (self.hass.states.is_state(source, "idle")
+                        or (radio.output(candidate) and self.hass.states.is_state(source, "paused"))):
                     queue[0]["direct"] = True
             if candidate != self.state:
                 candidate["revision"] = self.state["revision"] + 1
@@ -257,6 +262,8 @@ class Host:
                 if not any(i["cue"] == "oneoff" for i in
                            (candidate["live"] or {}).get("radio", {}).get("queue", [])):
                     self.oneoff = None
+            else:
+                self.music.sync(candidate["live"])
             self.watch_presence()
             self.schedule()
             return clip
@@ -270,6 +277,7 @@ class Host:
             if self.cancel:
                 self.cancel()
                 self.cancel = None
+        await self.music.close()
 
 
 def require_host(handler):
@@ -359,12 +367,32 @@ async def handle_studio(hass, connection, msg):
         connection.send_result(msg["id"], result)
 
 
+@websocket_api.websocket_command({
+    "type": f"{DOMAIN}/music",
+    probatio.Required("command"): dict,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_music(hass, connection, msg):
+    host = hass.data.get(DOMAIN)
+    if not host or host.closed or not connection.user.is_active:
+        connection.send_error(msg["id"], "unavailable", "HA Party is offline.")
+        return
+    try:
+        result = await host.music.control(msg["command"])
+    except ValueError as err:
+        connection.send_error(msg["id"], "music", str(err))
+    else:
+        connection.send_result(msg["id"], result)
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register static panel code and authenticated APIs once per Core process."""
     await hass.http.async_register_static_paths([
         StaticPathConfig(MODULE, str(Path(__file__).with_name("panel.js")), False)
     ])
-    for handler in (subscribe, handle_command, host_directory, handle_studio):
+    hass.http.register_view(audio.AudioView())
+    for handler in (subscribe, handle_command, host_directory, handle_studio, handle_music):
         websocket_api.async_register_command(hass, handler)
     return True
 

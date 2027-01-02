@@ -66,7 +66,11 @@ def _lineup(rows: object, previous: list[dict]) -> list[dict]:
             raise ValueError("Unknown or repeated activity ID.")
         else:
             available.remove(key)
-        activities.append({"id": key, "name": name, **_settings(row)})
+        sound = row.get("sound", "keep")
+        if sound not in ("keep", "speak", "pause"):
+            raise ValueError("Choose how this activity uses music.")
+        settings = {"sound": sound} if sound != "keep" else {}
+        activities.append({"id": key, "name": name, **_settings(row), **settings})
     return activities
 
 
@@ -94,6 +98,57 @@ def _guests(rows: object) -> list[dict]:
     return [{"id": uuid4().hex, **_guest(row)} for row in rows]
 
 
+def music_settings(data):
+    """Persist preferences only. Membership and queue identity belong to MA."""
+    if not isinstance(data, dict) or len(data) > 16:
+        raise ValueError("Check the music settings.")
+    mode = data.get("mode", "off")
+    if mode == "off":
+        return {"mode": "off"}
+    target, playlist = data.get("target"), data.get("playlist", "")
+    rooms = data.get("rooms", {})
+    if (mode not in ("current", "playlist") or not isinstance(rooms, dict)
+            or len(rooms) > 64):
+        raise ValueError("Choose a music source and up to 64 room presets.")
+    for key in (target, *rooms):
+        if not isinstance(key, str) or not fullmatch(r"media_player\.[a-z0-9_]{1,240}", key):
+            raise ValueError("Choose a Music Assistant player.")
+    if mode == "playlist" and (
+        not isinstance(playlist, str) or not playlist.isprintable()
+        or not 1 <= len(playlist.strip()) <= 240
+        or ("://" in playlist and not fullmatch(r"[\w.-]+://playlist/[^?#\s]+", playlist))
+    ):
+        raise ValueError("Enter a playlist name or Music Assistant playlist URI.")
+    config = {"mode": mode, "target": target, "rooms": {},
+              "playlist": playlist.strip() if mode == "playlist" else ""}
+    for key, default in (("keep", True), ("speakers", False), ("stop", False)):
+        if type(value := data.get(key, default)) is not bool:
+            raise ValueError("Check the music options.")
+        config[key] = value
+    if mode != "playlist":
+        config["stop"] = False
+    for entity, row in rooms.items():
+        if not isinstance(row, dict) or len(row) > 6:
+            raise ValueError("Check the room preset.")
+        preset = config["rooms"][entity] = {}
+        for field, default in (("limit", 100), ("level", None), ("boost", 0)):
+            value = row.get(field, default)
+            if field == "level" and value is None:
+                continue
+            if type(value) is not int or not 0 <= value <= 100:
+                raise ValueError("Use whole percentages from 0 to 100.")
+            preset[field] = value
+        if preset.get("level", 0) > preset["limit"]:
+            raise ValueError("A room level exceeds its limit.")
+    return config
+
+
+def activity_sound(live):
+    if live and (current := live["current"]):
+        return next(r.get("sound", "keep") for r in live["activities"] if r["id"] == current["id"])
+    return "keep"
+
+
 def _plan(data: dict, previous: list[dict]) -> dict:
     """Build a fresh plan from an allow-list, never store client state."""
     defaults = data.get("defaults", DEFAULTS)
@@ -119,6 +174,7 @@ def _plan(data: dict, previous: list[dict]) -> dict:
         "defaults": {**_settings(defaults), "gap": defaults["gap"]},
         "moments": moments,
         "guests": _guests(data.get("guests", [])),
+        "music": music_settings(data.get("music", {})),
     }
 
 
@@ -127,6 +183,8 @@ def _save(plans: dict, data: dict, key: str | None = None) -> None:
         raise ValueError("You can save up to 32 parties.")
     if key and "guests" not in data:
         data = {**data, "guests": plans[key]["guests"]}
+    if key and "music" not in data:
+        data = {**data, "music": plans[key].get("music", {})}
     plan = _plan(data, plans[key]["activities"] if key else [])
     for section in ("guests", "moments"):
         available = {r["id"] for r in plans[key][section]} if key else set()

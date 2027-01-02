@@ -1,6 +1,7 @@
 {
   "domain": "ha_party",
   "name": "HA Party",
+  "after_dependencies": ["music_assistant"],
   "codeowners": ["@DaFern"],
   "config_flow": true,
   "dependencies": ["frontend", "http", "panel_custom", "tts", "websocket_api"],
@@ -8,7 +9,7 @@
   "integration_type": "service",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/DaFern/HA-Party/issues",
-  "requirements": [],
+  "requirements": ["segno==1.6.6"],
   "single_config_entry": true,
-  "version": "0.4.0"
+  "version": "0.5.0"
 }

@@ -34,7 +34,7 @@ async function run(width) {
     field.dispatchEvent(new Event("input", { bubbles: true }));
   };
   const row = i => `.editRow[data-section=activities][data-index="${i}"]`;
-  let push, last;
+  let push, last, music;
   const plays = [], recordings = [];
   window.Audio = class {
     constructor(url) { this.src = url; }
@@ -58,7 +58,10 @@ async function run(width) {
   window.confirm = () => true;
   window.prompt = () => "Next weekend";
   panel.hass = {
-    states: { "tts.example": {} },
+    states: { "tts.example": {},
+      "media_player.band": { attributes: { friendly_name: "House", mass_player_type: "group",
+        group_members: ["media_player.room"] } },
+      "media_player.room": { attributes: { friendly_name: "Room <b>one</b>", mass_player_type: "player" } } },
     config: { time_zone: "Europe/London" },
     connection: {
       async subscribeMessage(callback, msg) {
@@ -69,6 +72,10 @@ async function run(width) {
       },
     },
     async callWS({type, command}) {
+      if (type === "ha_party/music") {
+        music = command;
+        return command.op === "share" ? { qr: "data:image/png;base64,", link: "https://example.invalid/" } : {};
+      }
       if (type === "ha_party/studio") {
         check(command.plan === "sample" && command.revision === state.revision, "studio revision");
         const card = sheet.cards[command.cue];
@@ -351,6 +358,50 @@ async function run(width) {
   check(last.op === "dj_say", "explicit on-air send after preview");
   fits();
   await click("end");
+  await click("edit");
+  get("#music").open = true;
+  input("[data-music=mode]", "current");
+  input("[data-music=target]", "media_player.band");
+  get("#room-presets").open = true;
+  input("[data-music=limit]", "45");
+  input("[data-music=boost]", "40");
+  await click("music_check");
+  check(music.entity === "media_player.room" && music.music.rooms[music.entity].limit === 45,
+    "sound check with draft limits");
+  await click("music_confirm", '[data-choice="Silent"]');
+  check(get("#room-presets").textContent.includes("Check power"), "silent room feedback");
+  input(`${row(0)} [name=sound]`, "pause");
+  await click("save");
+  check(last.activities[0].sound === "pause" && last.music.rooms[music.entity].boost === 40, "save room settings");
+  await click("start");
+  state.live.music = { playback: "playing", title: "Song <b>one</b>", name: "Band", count: 5, dynamic: true,
+    rooms: ["room", "second", "patio"].map((id, i) => ({ id: `media_player.${id}`, member: i < 2,
+      name: id, level: 20, limit: 45, online: true, toggle: true })) };
+  state.live.radio = { show: "Example", links: true, rooms: true, mode: "on", ready: true,
+    next: { id: "group", label: "Live" } };
+  push();
+  get("#music-live").open = true;
+  check(!get("#music-live b") && !get("[data-action=dj_output]"), "room DJ has no browser claim");
+  await click("music_pause");
+  check(music.op === "pause" && music.session === "run1", "bound pause");
+  input("[data-level]", "33");
+  get("[data-level]").dispatchEvent(new Event("change", { bubbles:true }));
+  await Promise.resolve();
+  check(music.level === 33 && music.entity === "media_player.room", "independent slider");
+  await click("music_leave");
+  get("#more-rooms").open = true;
+  input("[data-join-level]", "9");
+  state.live.music.count++;
+  push();
+  await click("music_join");
+  check(music.entity === "media_player.patio" && music.level === 9, "join only selected room at chosen level");
+  state.live.music.rooms[0].online = false;
+  push();
+  check(get("#music-live").open && get("#music-live").textContent.includes("Offline"), "member dropout");
+  await click("music_share");
+  check(get("dialog[open] img") && !get("dialog").textContent.includes("Band"), "guest-only QR");
+  await click("end");
+  check(!get("dialog[open]"), "dismiss QR at end");
 }
 const result = document.querySelector("#result");
 run(320).then(() => run(1000)).then(() => {

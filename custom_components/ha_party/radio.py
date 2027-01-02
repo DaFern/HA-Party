@@ -2,12 +2,24 @@
 
 from uuid import uuid4
 
-from .director import Conflict
+from .director import Conflict, activity_sound
 
 LIVE_OPS = ("dj_mode", "dj_skip", "dj_stop", "dj_next", "dj_tie", "dj_close",
             "dj_claim", "dj_done", "dj_boundary", "dj_say")
 LINKS = ("joke", "callback", "link", "link2")
 LEASE = 55
+
+
+def output(state):
+    live = state["live"]
+    return live and state["plans"][live["plan"]].get("music", {}).get("speakers", False)
+
+
+def source(state):
+    if output(state):
+        return state["plans"][state["live"]["plan"]]["music"]["target"]
+    sheet = studio_for(state)
+    return sheet and sheet["profile"]["source"]
 
 
 def studio_for(state):
@@ -57,7 +69,7 @@ def enqueue(live, sheet, cue, now, *, guest=None, activity=None, present=None, d
         radio["notice"] = "No published take for this cue. Announce it yourself."
         return
     # A normal track can run longer than the freshness window of a timed cue.
-    ttl = 300 if sheet["profile"]["source"] and not direct else 60
+    ttl = 300 if (sheet["profile"]["source"] or radio.get("rooms")) and not direct else 60
     item = {"id": uuid4().hex, "cue": cue, "take": card["published"],
             "label": card["label"], "guest": guest, "present": present, "activity": activity,
             "expires": now + (1800 if present else ttl), "direct": direct}
@@ -94,6 +106,7 @@ def update(before, state, events, now):
         return
     live = state["live"]
     radio = live.setdefault("radio", initial(sheet["profile"]))
+    radio["rooms"] = output(state)
     if radio["gap"] <= now:
         radio["gap"] = 0
     current = (live["current"] or {}).get("id")
@@ -116,7 +129,8 @@ def update(before, state, events, now):
         elif kind == "activity_started":
             cue = "game-" + current
             if sheet["cards"].get(cue, {}).get("label") == live["current"]["name"]:
-                enqueue(live, sheet, cue, now, activity=current)
+                enqueue(live, sheet, cue, now, activity=current,
+                        direct=radio["rooms"] and activity_sound(live) != "keep")
             elif not radio["quiet"]:
                 radio["notice"] = "Tonight's activity changed. Introduce it yourself."
         elif kind == "activity_done" and not current and not live["queued"] and not radio["queue"]:
@@ -148,7 +162,7 @@ def ready(state, now):
         return False
     item = radio["queue"][0]
     return (radio["mode"] != "quiet" and radio["gap"] <= now and valid(live, item, now)
-            and (item["direct"] or not studio_for(state)["profile"]["source"]))
+            and (item["direct"] or not source(state)))
 
 
 def deadlines(state):
@@ -213,7 +227,8 @@ def command(state, cmd, now):
         if not ready(state, now) or queue[0]["id"] != cmd.get("item"):
             raise Conflict("Already taken or no longer on air.")
         item = queue.pop(0)
-        item.update(until=now + LEASE, expires=now + LEASE)
+        lease = 90 if output(state) else LEASE
+        item.update(until=now + lease, expires=now + lease)
         radio.update(speaking=item, notice="")
         if item["cue"] not in ("welcome", "oneoff"):
             radio["used"].append(item["cue"])
@@ -253,7 +268,7 @@ def view(state, now):
     return {
         **{k: radio[k] for k in ("mode", "quiet", "notice")},
         "show": sheet["profile"]["show"], "links": sheet["profile"]["mode"] == "radio",
-        "ready": ready(state, now),
+        "ready": ready(state, now), "rooms": output(state),
         "speaking": (radio["speaking"] or {}).get("id"),
         "next": {k: radio["queue"][0][k] for k in ("id", "label")} if radio["queue"] else None,
     }

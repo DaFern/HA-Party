@@ -74,6 +74,16 @@ const css = `
   h2,summary { font-size:17px; font-weight:650; }
   h3 { font-size:19px; }
   summary { cursor:pointer; }
+  #music-live summary,#music summary { overflow-wrap:anywhere; }
+  #music label.row { flex-direction:row; flex-wrap:nowrap; }
+  #music input[type=checkbox] { width:22px; min-width:22px; min-height:22px; }
+  #music-live input[type=range] { width:100%; padding:0; }
+  .sound-levels { display:grid; grid-template-columns:repeat(auto-fit,minmax(78px,1fr)); gap:8px; }
+  .sound-levels input { width:100%; }
+  dialog { border:0; border-radius:18px; color:inherit; background:var(--card);
+    width:min(360px,90%); text-align:center; }
+  dialog::backdrop { background:#141427; }
+  dialog img { width:100%; image-rendering:pixelated; }
   small,.hint { color:var(--quiet); font-size:13px; }
   .eyebrow { font-size:11px; font-weight:750; letter-spacing:1.6px; text-transform:uppercase; }
   .hero { background:radial-gradient(circle at 110% -40%,#a052cd 0,transparent 55%),
@@ -156,9 +166,14 @@ class PartyPanel extends HTMLElement {
       <main><div id="error" role="alert"></div><div id="body">Connecting…</div></main></div>`;
     this.body = this.shadowRoot.querySelector("#body");
     this.dj = new DJ(this);
+    this.music = new MusicPanel(this);
     this.menu = this.shadowRoot.querySelector("ha-menu-button");
     this.body.addEventListener("click", event => {
       const target = event.target.closest("button[data-action]");
+      if (target?.dataset.action.startsWith("music_")) {
+        if (!this.busy) this.music.action(target.dataset);
+        return;
+      }
       if (target?.dataset.action.startsWith("dj_")) {
         if (!this.busy) this.dj.action(target.dataset);
         return;
@@ -207,6 +222,9 @@ class PartyPanel extends HTMLElement {
     });
     this.body.addEventListener("change", event => {
       const field = event.target;
+      if (field.dataset.level) {
+        this.music.action({ action: "music_level", id: field.dataset.level, level: Number(field.value) });
+      }
       if (field.dataset.dj) this.dj.changed(field);
       if (field.dataset.priority !== undefined && !this.busy) {
         this.send({ op: "priority", activity_id: field.dataset.priority, value: field.value });
@@ -246,6 +264,7 @@ class PartyPanel extends HTMLElement {
     this.body.textContent = "Connecting…";
   }
   resetPrivate() {
+    this.music.reset();
     this.draft = this.tonight = this.directory = this.editing = null;
     this.history = [];
     this.names = this.group = "";
@@ -275,10 +294,18 @@ class PartyPanel extends HTMLElement {
     const before = this.state?.live;
     const previousRevision = this.state?.revision;
     if (!state || state.admin === false) this.resetPrivate();
-    if (before?.session !== state?.live?.session) this.directory = null;
+    if (before?.session !== state?.live?.session) {
+      this.directory = null;
+      this.music.reset();
+    }
     this.state = state;
     if (state) this.offset = state.now - Date.now() / 1000;
     this.dj.receive(before, state);
+    if (state?.admin && before?.music && state.live?.music &&
+        previousRevision === state.revision && before.session === state.live.session && !this.busy) {
+      if (!this.draft) this.music.refresh();
+      return;
+    }
     if (this.draft && !this.busy && state && this.draftRevision !== state.revision) {
       // Timer and moment updates don't invalidate an activity-only draft.
       const live = state.live;
@@ -436,6 +463,8 @@ class PartyPanel extends HTMLElement {
         }) : plan ? structuredClone(plan) : example(template);
         this.draft.defaults ??= { ...defaults };
         this.draft.guests ??= [];
+        this.draft.music ??= { mode: "off" };
+        this.music.reset();
         this.names = this.group = "";
         this.directory = null;
         if (action === "edit") this.draft.id = id;
@@ -522,14 +551,14 @@ class PartyPanel extends HTMLElement {
         if (confirm(`Delete the saved party “${plan.name}” and all its recordings?`)) this.send({ op: "delete", id });
         return;
       case "start":
-        if (confirm(`Start “${plan.name}” now?`)) this.send({ op: "start", id, pace: this.pace });
+        if (confirm(`Start “${plan.name}” now?\n${this.music.summary(plan)}`)) this.send({ op: "start", id, pace: this.pace });
         return;
       case "pace":
         if (live) return this.send({ op: "pace" });
         this.pace = this.pace === "short" ? "normal" : "short";
         break;
       case "end":
-        if (confirm("End this party and cancel remaining timers? Your saved plan stays available.")) {
+        if (confirm(`End this party and cancel remaining timers?\n${this.music.ending(this.state.plans[live.plan])}`)) {
           this.send({ op: "end" });
         }
         return;
@@ -545,6 +574,12 @@ class PartyPanel extends HTMLElement {
     this.render();
   }
   updateDraft(field) {
+    if (field.dataset.music) return this.music.edit(field);
+    if (field.dataset.level || field.dataset.joinLevel) {
+      if (field.dataset.joinLevel) this.music.joinLevels[field.dataset.joinLevel] = Number(field.value);
+      field.closest("label").querySelector("output").textContent = `${field.value}%`;
+      return;
+    }
     if (field.id === "names" || field.id === "group") {
       this[field.id] = field.value;
       return;
@@ -618,6 +653,7 @@ class PartyPanel extends HTMLElement {
         const param = `data-id="${id}"`;
         return `<section class="space"><h3>${escapeText(plan.name)}</h3>
           <p class="hint">${plan.activities.length} activities · ${plan.moments.length} scheduled moments · ${plan.guests?.length || 0} guests</p>
+          <p class="hint">${escapeText(this.music.summary(plan))}</p>
           <div class="row space">${button("start", "Start party", "primary grow", param)}
           ${button("edit", "Edit", "", param)}${button("duplicate", "Duplicate", "", param)}
           ${button("dj_open", `${icon("microphone")} DJ studio`, "", param)}
@@ -788,6 +824,9 @@ class PartyPanel extends HTMLElement {
           ${locked ? '<p class="hint">Playing · Finish before changing or removing this activity.</p>' :
             `<p class="hint info" ${this.openRow === i ? "hidden" : ""}>${item.minutes || "–"} / ${item.short || "–"} min · ${item.priority === "must" ? "Must play" : "Optional"}</p>
             <div class="options" ${this.openRow === i ? "" : "hidden"}>${this.lengths(item)}
+            ${edit.music?.mode !== "off" ? `<label class="space">Sound<select name="sound">
+              ${this.music.options({keep:"Keep music",speak:"Speak over music",pause:"Pause for activity"}, item.sound || "keep")}
+            </select></label>` : ""}
             ${button("reset", "Use party defaults", "plain", attr)}</div>`}` :
           `<label class="space">Local time<input required type="time" name="time" value="${escapeText(item.time)}"></label>`}
         </div>`;
@@ -801,6 +840,7 @@ class PartyPanel extends HTMLElement {
           <label class="space">Changeover (min, for planning)<input required type="number" name="gap" min="0" max="60" value="${edit.defaults.gap}"></label>
         </details>`}
       <p class="hint estimate">${this.summary()}</p></section>
+      ${this.tonight ? "" : this.music.editor()}
       <section><div class="row spread"><h2>Activities</h2>
       ${button("add", "+ Add activity", "", `data-section="activities" ${edit.activities.length >= 40 ? "disabled" : ""}`)}</div>
       <p class="hint">Drag or use the arrows. Times show Normal / Short.</p>
@@ -843,6 +883,7 @@ class PartyPanel extends HTMLElement {
       </section>
       ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
       ${this.decisions(live)}
+      ${live.music && !previewPlan ? this.music.live(live.music) : ""}
       ${live.radio ? this.dj.controls(live) : ""}
       ${last ? `<section class="warning" role="status">Latest moment · ${last.time} · ${escapeText(last.name)}</section>` : ""}
       <div class="row spread"><h2>Activities</h2>${this.paceButton(live.pace)}</div>
@@ -949,7 +990,7 @@ class DJ {
   }
   async pump() {
     const p = this.panel, radio = p.state?.live?.radio;
-    if (!this.output || this.player || this.claim || !radio?.ready || !radio.next) return;
+    if (!this.output || this.player || this.claim || radio?.rooms || !radio?.ready || !radio.next) return;
     const item = this.claim = radio.next.id;
     const start = performance.now();
     const clip = await this.live("dj_claim", { item });
@@ -968,11 +1009,12 @@ class DJ {
       <div class="row">${modes.filter(([key]) => r.links || key !== "on").map(([key, name]) =>
         button("dj_mode", name, r.mode === key ? "primary" : "",
           `data-choice="${key}" aria-pressed="${r.mode === key}"`)).join("")}</div>
-      <details id="dj-controls" ${!this.output && r.next ? "open" : ""}>
+      <details id="dj-controls" ${!r.rooms && !this.output && r.next ? "open" : ""}>
       <summary>${escapeText(r.show)} · ${r.quiet ? "Quiet activity" : r.speaking ? "Speaking" :
-        this.output ? "Listening here" : "Output off here"}</summary>
-      <p class="hint space">Keep one administrator panel open for sound. Playback uses this device.</p>
-      ${button("dj_output", this.output ? "Disable here" : "Listen here", "space")}
+        r.rooms ? "Party speakers" : this.output ? "Listening here" : "Output off here"}</summary>
+      ${r.rooms ? `<p class="hint space">Music Assistant · Stop revokes the clip. Buffered speech may finish.</p>` :
+        `<p class="hint space">Keep one administrator panel open for sound. Playback uses this device.</p>
+        ${button("dj_output", this.output ? "Disable here" : "Listen here", "space")}`}
       ${r.next ? `<p class="space">Next · ${escapeText(r.next.label)} ${r.ready ? "" : "· Waiting for a gap"}</p>` : ""}
       <div class="row space">${button("dj_next", "Play next", "", disabled)}
       ${button("dj_skip", "Skip link", "", r.next ? "" : "disabled")}
@@ -1070,7 +1112,7 @@ class DJ {
     p.error("");
     try {
       if (action === "dj_say") {
-        if (!this.output) throw Error("Choose Listen here before previewing an on-air message.");
+        if (!this.output && !live.radio.rooms) throw Error("Choose Listen here before previewing an on-air message.");
         const line = prompt("Private preview first. What should the presenter say?");
         if (line?.trim()) await this.audition(line);
         return;
@@ -1231,6 +1273,212 @@ class DJ {
         ${entries.map(([id, card], index) => (entries[index - 1]?.[1].group !== card.group ?
           `<h3 class="space">${escapeText(card.group)}</h3>` : "") + this.cue(id, card)).join("")}
       </section>`}</div>`;
+  }
+}
+
+class MusicPanel {
+  constructor(panel) {
+    this.panel = panel;
+    this.reset();
+  }
+  reset() {
+    this.dialog?.close();
+    this.epoch = Symbol();
+    this.checks = {};
+    this.joinLevels = {};
+    this.pending = false;
+  }
+  name(id) {
+    return this.panel.ha.states[id]?.attributes?.friendly_name || id || "Choose a player";
+  }
+  options(entries, selected) {
+    return Object.entries(entries).map(([id, label]) =>
+      `<option value="${escapeText(id)}" ${selected === id ? "selected" : ""}>${escapeText(label)}</option>`).join("");
+  }
+  ending(plan) {
+    if (!plan.music || plan.music.mode === "off") return "No music controls";
+    return plan.music.mode === "playlist" && plan.music.stop ?
+      "At end: stop party-started music if still under party control." :
+      "At end: leave music playing. Paused music stays paused.";
+  }
+  summary(plan) {
+    const c = plan.music;
+    if (!c || c.mode === "off") return "No music controls";
+    const start = c.mode === "playlist" ? `Replace queue with ${c.playlist}` : "Use what’s playing";
+    return `${start} · ${this.name(c.target)} · ${c.keep ? "Keep levels" : "Apply levels"}. ${this.ending(plan)}`;
+  }
+  edit(field) {
+    const p = this.panel, c = p.draft.music, key = field.dataset.music, id = field.dataset.room;
+    if (p.editing !== field) p.remember();
+    p.editing = field;
+    const value = field.type === "checkbox" ? field.checked :
+      field.type === "number" ? (field.value === "" ? null : field.valueAsNumber) : field.value;
+    if (id) {
+      c.rooms ??= {};
+      c.rooms[id] ??= {};
+      c.rooms[id][key] = value;
+      delete this.checks[id];
+    } else if (key === "mode") {
+      Object.assign(c, { mode: value, rooms: c.rooms || {}, keep: c.keep ?? true });
+    } else c[key] = value;
+    if (["mode", "target", "keep"].includes(key)) {
+      this.checks = {};
+      p.render();
+    }
+  }
+  check(id) {
+    const attr = `data-id="${escapeText(id)}"`;
+    const status = this.checks[id];
+    return `<div class="row space">
+      ${button("music_check", "Check sound", "", `${attr} ${this.pending ? "disabled" : ""}`)}
+      ${status ? ["Heard it","Silent"].map(label => button("music_confirm", label,
+        status === label ? "primary" : "", `${attr} data-choice="${label}"`)).join("") : ""}
+      </div>${status === "Silent" ? `<p class="hint">Check power, mute and volume. Rejoin if supported.</p>` : ""}`;
+  }
+  editor() {
+    const p = this.panel, c = p.draft.music, states = p.ha.states;
+    const players = Object.entries(states).filter(([id,s]) => id.startsWith("media_player.") &&
+      ["group","player"].includes(s.attributes?.mass_player_type));
+    const names = Object.fromEntries(players.map(([id]) => [id, this.name(id)]));
+    if (c.target && !names[c.target]) names[c.target] = `${c.target} · unavailable`;
+    const target = states[c.target]?.attributes;
+    const members = new Set(target?.group_members || []);
+    if (target?.mass_player_type === "player") members.add(c.target);
+    const ids = [...new Set([...members, ...Object.keys(c.rooms || {})])];
+    const tick = (key, label) => `<label class="row space"><input type="checkbox" data-music="${key}"
+      ${c[key] ? "checked" : ""}>${label}</label>`;
+    return `<details id="music"><summary>Music & rooms · ${c.mode === "off" ? "Off" : escapeText(this.name(c.target))}</summary>
+      <label class="space">Music<select data-music="mode">
+        ${this.options({ off: "No music", current: "Use what’s playing", playlist: "Start a playlist" }, c.mode)}
+      </select></label>
+      ${c.mode === "off" ? "" : `
+        <label class="space">Player or group<select required data-music="target">
+          ${this.options({ "": "Choose a player", ...names }, c.target || "")}
+        </select></label>
+        ${players.length ? "" : "<p class='hint'>Add Music Assistant in Devices & services or choose No music.</p>"}
+        ${c.mode === "playlist" ? `<label class="space">Playlist name or URI
+          <input required maxlength="240" data-music="playlist" value="${escapeText(c.playlist || "")}"></label>
+          <p class="hint">Replaces the selected queue once at Start.</p>
+          ${tick("stop", "Stop party-started music at end")}` : ""}
+        <p class="hint">${escapeText(this.ending({music:c}))}</p>
+        ${tick("speakers", "Send live DJ to party speakers")}
+        <p class="hint">Auditions stay on this device. For checks and speech, set each player’s announcement volume strategy to None in Music Assistant.</p>
+        ${tick("keep", "Keep current levels")}
+        <details id="room-presets" class="space"><summary>Advanced · Room presets</summary>
+        <p class="hint">Only current members get start levels. Boost is relative: +40% turns 20 into 28. Limits apply to party commands.</p>
+        ${ids.map(id => {
+          const row = c.rooms?.[id] || {};
+          const number = (key, title, fallback) => `<label>${title}<input type="number" min="0" max="100"
+            data-music="${key}" data-room="${escapeText(id)}" value="${row[key] ?? fallback}"
+            ${key === "level" ? 'placeholder="As is"' : "required"}></label>`;
+          return `<div class="list"><h3>${escapeText(this.name(id))}</h3><div class="sound-levels">
+            ${c.keep ? "" : number("level", "Start %", "")}${number("limit", "Limit %", 100)}
+            ${number("boost", "Boost %", 0)}</div>
+            ${members.has(id) ? this.check(id) : "<p class='hint'>Outside this group</p>"}</div>`;
+        }).join("") || "<p class='hint'>Choose a player with available rooms.</p>"}</details>
+        <p class="hint">Choose Keep music, Speak over music or Pause for activity under each activity’s Settings.</p>`}
+      </details>`;
+  }
+  live(m) {
+    const control = (op, title, id) => button(`music_${op}`, title, "",
+      `${id ? `data-id="${escapeText(id)}"` : ""} ${this.pending ? "disabled" : ""}`);
+    const playing = m.playback === "playing";
+    const members = m.rooms.filter(r => r.member);
+    const available = m.rooms.filter(r => !r.member && r.toggle);
+    return `<details id="music-live"><summary>Now playing · ${escapeText(m.title || m.name || "Unavailable")}
+      ${m.playback ? ` · ${escapeText(m.playback)}` : ""}</summary>
+      ${m.notice ? `<p role="status" class="warning space">${escapeText(m.notice)}</p>` : ""}
+      ${!m.name ? "" : `<p class="hint">${escapeText(m.name)} · ${m.count == null ? "Start music in Music Assistant to use queue controls." : `${m.count} in queue`}</p>
+      <div class="row space">${playing || m.playback === "paused" ?
+        control(playing ? "pause" : "resume", playing ? "Pause" : "Resume") : ""}
+        ${m.count != null ? control("share", "Share requests") : ""}</div>
+      ${members.map(r => `<div class="list"><div class="row spread"><h3>${escapeText(r.name)}</h3>
+        ${r.toggle && members.length > 1 ? control("leave", "Remove", r.id) : ""}</div>
+        ${!r.online ? "<p class='warning'>Offline · Check power and connection.</p>" :
+        r.level == null ? "<p class='hint'>No independent volume control.</p>" :
+        `<label><span>Volume · <output>${r.level}%</output> · limit ${r.limit}%</span>
+          <input type="range" min="0" max="${r.limit}" value="${Math.min(r.level,r.limit)}"
+            data-level="${escapeText(r.id)}" ${this.pending ? "disabled" : ""}></label>
+          ${r.check === false ? "<p class='hint'>Check this fixed speaker separately in Music Assistant.</p>" : this.check(r.id)}
+          ${r.toggle && members.length > 1 ? control("rejoin", "Rejoin", r.id) : ""}`}</div>`).join("")}
+      ${available.length ? `<details id="more-rooms" class="space"><summary>Add a room</summary>
+        ${available.map(r => {
+          const level = Math.min(this.joinLevels[r.id] ?? r.level, r.limit);
+          return `<div class="list">
+          ${r.level == null ? "" : `<label><span>Join at · <output>${level}%</output></span>
+            <input type="range" min="0" max="${r.limit}" value="${level}"
+            data-join-level="${escapeText(r.id)}"></label>`}
+          ${control("join", `Add ${escapeText(r.name)}`, r.id)}</div>`;
+        }).join("")}</details>` :
+        `<p class="hint">${m.dynamic ? "No other free rooms. Check busy or offline players in Music Assistant." : "Membership is fixed in Music Assistant."}</p>`}`}
+      </details>`;
+  }
+  refresh() {
+    const p = this.panel, el = p.body.querySelector("#music-live");
+    if (!el || !p.state?.live?.music || el.querySelector("input:active")) return;
+    const open = el.open, more = el.querySelector("#more-rooms")?.open;
+    el.outerHTML = this.live(p.state.live.music);
+    p.body.querySelector("#music-live").open = open;
+    const list = p.body.querySelector("#more-rooms");
+    if (list) list.open = !!more;
+  }
+  share(result) {
+    this.dialog?.close();
+    const d = this.dialog = document.createElement("dialog");
+    d.innerHTML = `<h2>Request a song</h2><img alt="Music Assistant guest request QR">
+      <div class="row"><button class="grow">Copy guest link</button><button>Close</button></div>`;
+    d.querySelector("img").src = result.qr;
+    const [copy, close] = d.querySelectorAll("button");
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(result.link); copy.textContent = "Copied"; }
+      catch { copy.textContent = "Scan the code instead"; }
+    };
+    close.onclick = () => d.close();
+    const expiry = setTimeout(() => d.close(), 120000);
+    d.onclose = () => { clearTimeout(expiry); d.remove(); };
+    this.panel.shadowRoot.append(d);
+    d.showModal();
+  }
+  async action({action, id, choice, level}) {
+    const p = this.panel, op = action.slice(6), epoch = this.epoch;
+    if (this.pending) return;
+    if (op === "confirm") {
+      this.checks[id] = choice;
+      return p.render();
+    }
+    if (op === "check" && !confirm(`Play a brief test tone on ${this.name(id)}? Music may pause briefly.`)) return;
+    if (op === "rejoin" && !confirm(`Disconnect and rejoin ${this.name(id)}?`)) return;
+    this.pending = true;
+    p.error("");
+    const draft = p.draft;
+    if (op === "join") {
+      const slider = [...p.body.querySelectorAll("[data-join-level]")].find(f => f.dataset.joinLevel === id);
+      if (slider && (id in this.joinLevels || p.state.live.music.rooms.find(r => r.id === id)?.level > Number(slider.max))) {
+        level = Number(slider.value);
+      }
+    }
+    const command = { op, entity: id, level, session: p.state.live?.session,
+      ...(draft ? {music: draft.music, revision: p.draftRevision} : {}) };
+    if (op === "check") delete this.checks[id];
+    this.refresh();
+    try {
+      const result = await p.ha.callWS({ type: "ha_party/music", command });
+      if (this.epoch !== epoch || draft !== p.draft || !p.state?.admin) return;
+      if (op === "check") this.checks[id] = "Waiting";
+      if (["join","leave","rejoin"].includes(op)) {
+        delete this.joinLevels[id];
+        delete this.checks[id];
+      }
+      if (op === "share") this.share(result);
+    } catch (error) {
+      if (this.epoch === epoch) p.error(error.message || "Check Music Assistant before trying again.");
+    } finally {
+      if (this.epoch === epoch) {
+        this.pending = false;
+        if (draft && p.draft === draft) p.render();
+        else this.refresh();
+      }
+    }
   }
 }
 

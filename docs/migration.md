@@ -5,7 +5,7 @@ device-specific automations. HA Party starts with the reusable scheduling
 rules. It does not import an existing installation. Keep the original setup
 available until the features you rely on have been rehearsed.
 
-## Available in 0.4.0
+## Available in 0.5.0
 
 Recreate each occasion as a saved plan. Use activities for things the host
 chooses to start and moments for things that happen at a particular clock
@@ -25,27 +25,39 @@ Guest lists belong to plans, while attendance, walk-ins, pending decisions
 and welcome history belong to one run. Administrators choose co-host accounts
 and optional Companion App destinations once per workspace. The optional
 [DJ studio](../README.md#optional-dj-studio) prepares versioned recordings
-for browser playback. Rebuild the cue sheet from your actual plan. Select
+for browser or Music Assistant playback. Rebuild the cue sheet from your actual plan. Select
 the original voice and delivery options only if your provider supports them.
 Test an audition, an interrupted batch and one replacement take first.
 Rehearse a quiet round, late arrival, departure, tie, track change and
 restart with the provider offline. Verify actual sound, browser permissions
 and timing on the intended device before depending on this output.
 
+## Music Assistant rehearsal
+
+Start with [Use what’s playing](../README.md#optional-music-assistant)
+on a test group. Check the current queue, three unequal levels, limits and
+one group announcement. Listen in every room. Try a manual volume change,
+an unavailable room, targeted sound check and rejoin. Remove a room, reconnect
+and restart; only deliberately selected rooms should play. Check timing on
+the actual group and verify the local signed fetch works on your network.
+
+Scan the Party guest QR on another phone. Add one request during a paused
+round, switch straight to another paused activity and finish. Check that
+playback returns at its position where supported, with the request queued
+once. Test an already paused queue, source change, restart and End during a
+round. Check both end choices with a disposable playlist. Also start a
+timer-only party with MA offline. The adapter uses Home Assistant's MA
+client and player cache; incompatible versions or missing server permissions
+can disable individual controls. The internal activity clip path is separate
+from queue playback; game controllers are still to come.
+
 ## Proposed next stages
 
-1. **Music and announcements.** Select a Music Assistant group and inspect its
-   current members and queue at runtime. Respect manual membership changes,
-   guest requests and individual volumes. Make announcement gain configurable.
-   Use group announcements for short links. For exclusive activities, pause
-   only playing audio and resume only what the activity paused, checking for
-   an intervening source change. Test member dropout and recovery separately
-   from media retrieval: a successful fetch does not prove sound was heard.
-2. **Games.** Add optional activity-specific controllers for scoring, ties,
+1. **Games.** Add optional activity-specific controllers for scoring, ties,
    undo, rounds, answer reveals and private user-supplied media. Keep answers
    server-side until reveal, including for participating hosts. Keep game audio
    separate from the guest queue. Informal games can stay as simple timers.
-3. **Room effects and special occasions.** Map optional scenes, lighting limits,
+2. **Room effects and special occasions.** Map optional scenes, lighting limits,
    displays and input routing per installation. Make countdowns and other timed
    programmes opt-in, with a clock rehearsal and a way to cancel. A generic
    moment is not a calibrated audio cue.

@@ -46,6 +46,7 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         self.hass = HomeAssistant(directory)
         self.addCleanup(self.hass.import_executor.shutdown)
         self.hass.http = AsyncMock()
+        self.hass.http.register_view = Mock()
         self.store = MemoryStore()
         self.enterContext(patch.object(party, "_store", return_value=self.store))
         self.entry = Mock(entry_id="example")

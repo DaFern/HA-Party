@@ -4,10 +4,11 @@ Plan a party once and host it from the Home Assistant sidebar. Start with **Birt
 **Games night**, **New Year’s Eve** or a **Blank party**. Pick activities as you go.
 The timer tells you when time is up; the host decides when to move on.
 
-**0.4.0 · DJ studio** — one live party at a time. Administrators
+**0.5.0 · Music Assistant & rooms** — one live party at a time. Administrators
 build plans, invite hosts and optionally prepare a personalised radio show.
 Share check-in and timer decisions from the panel or the Home Assistant
-Companion App. Interactive games, multi-room music and lighting are
+Companion App. Keep a live Music Assistant queue across activities and route
+the DJ to party speakers. Interactive games and lighting are
 [planned separately](docs/migration.md). The example activities are timers;
 choosing *Karaoke* won't start a player.
 
@@ -104,6 +105,65 @@ other decisions expire after ten minutes. Ignoring a timer leaves the game
 running. A timing hint includes changeovers before the next scheduled moment.
 Restarting restores pending decisions without replaying delivered alerts.
 
+## Optional Music Assistant
+
+Leave **Music & rooms** off for a timer-only party. For music, add Home
+Assistant's Music Assistant integration first. In the party editor:
+
+1. Choose **Use what’s playing** and an existing group or independent player.
+   This leaves the queue alone. **Start a playlist** instead takes a playlist
+   name or MA playlist URI and **replaces that queue once at Start**. Choose
+   whether to stop party-started playback at the end. Check the summary on
+   the saved party before starting.
+2. Leave **Keep current levels** on, or set individual start levels under
+   **Advanced → Room presets**. A blank start level leaves that room alone.
+   Presets apply once to existing members, never on reconnect. A limit caps
+   party commands, not the physical volume knob. If a room is already over
+   its limit, turn it down before checking sound or announcing.
+3. For speaker announcements and sound checks, set **Announcement volume
+   strategy** to **None** for participating players in Music Assistant so it
+   won't apply a second gain. HA Party checks this setting before sending.
+   Set an optional relative boost per room: a 40% boost takes 20 to 28,
+   capped at the room limit. Choose **Check sound** to send a short test tone
+   to that room. For fixed members, check the individual player separately
+   in MA. Listen and mark **Heard it** or **Silent**. These are local
+   reminders for this panel. A successful fetch cannot confirm audible sound.
+4. Tick **Send live DJ to party speakers** to route published cues and approved
+   one-offs through one MA group announcement. Timing follows that player.
+   Auditions and previews remain on your device. Speaker playback needs an
+   internal Home Assistant URL reachable from MA. Devices may briefly pause
+   music during speech; actual synchronisation depends on the group. HA Party
+   restores temporary gains only on rooms still reporting the applied level.
+   Check levels after lost connections, unexpected shutdowns or failed restores.
+5. In each activity's **Settings**, **Keep music** leaves normal cue timing
+   in place. **Speak over music** releases the introduction immediately.
+   **Pause for activity** pauses a playing queue until you leave the last
+   consecutive exclusive activity. DJ quiet settings still take precedence.
+
+During the party, administrators can expand **Now playing** to pause or
+resume, change a single level or add/remove rooms on supported dynamic
+groups. Set **Join at** before adding a quieter room. For synchronised
+announcements choose a dedicated MA group, not an ad-hoc sync leader.
+A room busy elsewhere may need releasing in MA first. **Rejoin**
+disconnects and reconnects just the chosen member. Membership comes from
+MA; HA Party never rebuilds the group or silently re-adds a removed room.
+When a speaker drops out, check it again after it reconnects.
+
+For guest requests, configure the **Party** plugin on the same MA server,
+enable guest access and select the party queue. Tap **Share requests** to
+show a locally generated QR or copy the guest link. The link grants guest
+access: share it only with guests. Closing the code or ending HA Party does
+not revoke access in MA. MA manages expiry and network reachability.
+
+Exclusive playback uses queue pause/play, never a queue snapshot. Requests
+can still be added. Position recovery depends on the player. A source or
+item change, manual takeover, missing confirmation or restart can disarm
+automatic control; check **Now playing** and resume manually if necessary.
+Ending the party never resumes paused music. Optional stop applies only to
+recognised playback from a playlist started by this run. No playlist,
+room preset or pause command is replayed on restart. If MA is missing,
+the timer and party controls still work.
+
 ## Optional DJ studio
 
 Save a **Birthday** party, then choose **DJ studio** next to it. Try **Radio
@@ -143,25 +203,27 @@ publication for review. Removing activities, moments, guest consent or joke
 lines retires those cues and their takes. Duplicates copy presenter settings,
 not recordings. Plan deletion removes associated takes. Keep your originals.
 Audio stays in private Home Assistant storage, accessible to administrators;
-the integration uses authenticated WebSocket transfers, no public clip URLs.
+the panel uses authenticated WebSocket transfers. Speaker output grants
+MA a signed, short-lived local URL for the current clip only.
 Backups may contain private content. Your TTS provider's own policies apply.
 
 ### Live sound
 
-Start the party and expand the DJ strip. Choose **Listen here** on one
+With party speaker output off, expand the DJ strip. Choose **Listen here** on one
 administrator device, allow browser audio and keep the panel connected.
 One panel can claim each cue; claims expire after 55 seconds. Re-enable
-output after reconnecting. This version plays through the browser; it needs
+output after reconnecting. Browser output needs
 a connection to Home Assistant but published clips need no internet or TTS.
 
 - **On air** includes optional links. **Essentials** drops queued chatter.
   **Quiet** stops speech and discards the queue. Quiet activities defer
   welcomes; leaving removes a guest's pending welcome.
-- A player selected under **Advanced** supplies track changes for timing.
-  No commands go to that player. **Play next** releases a waiting cue or
+- For browser output, a player selected under **Advanced** supplies track
+  changes for timing only. **Play next** releases a waiting cue or
   requests an unused link while socialising. Without a player, event cues
   play at the next gap and optional links are manual. Use **Skip link**
-  or **Stop speaking** as needed.
+  or **Stop speaking** as needed. Stop revokes speaker fetches; already
+  buffered audio can finish. Unconfirmed clips aren't automatically retried.
 - **Confirm tie** during a game cues a tiebreak line. **Sign off** cues
   the closing before you end. Missing recordings may prompt a manual
   announcement. A generic welcome can cover walk-ins or missing names.
@@ -233,7 +295,7 @@ out of them.
 | `welcome` | `guests` (consenting guests' `name`, `pronunciation`, `line`), `generic` (count of others) |
 
 For example, a `moment` named `Light the candles` can trigger an existing scene.
-Apart from optional phone notifications, the integration does not operate devices. Ending the party emits only
+Ending the party emits only
 `party_ended`, even if an activity is running.
 
 ## Development checks
@@ -246,10 +308,11 @@ node --check custom_components/ha_party/panel.js
 ```
 
 The Director tests require Python 3.11+ with time zone data. The component tests
-also require Home Assistant Core (tested with 2026.12.2 on Python 3.14); they
+also require Home Assistant Core (tested with 2026.12.2 on Python 3.14)
+and the integration's `segno==1.6.6` dependency; they
 skip if Core is absent. They use Core's panel registration, WebSocket handlers
 and event bus, with in-memory storage, simulated TTS, playback clients,
-phone registrations and notification services, and a mock HTTP server.
+phone registrations, notification services, MA players and a mock HTTP server.
 
 Open [`tests/panel.html`](tests/panel.html) locally in Chromium. The fixture
 uses a simulated connection and reports `PASS: 320px and 1000px` after exercising
