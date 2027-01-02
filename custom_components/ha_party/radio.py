@@ -110,7 +110,9 @@ def update(before, state, events, now):
     if radio["gap"] <= now:
         radio["gap"] = 0
     current = (live["current"] or {}).get("id")
-    radio["quiet"] = current in sheet["profile"]["quiet"]
+    game = (live["current"] or {}).get("game", {})
+    radio["quiet"] = (current in sheet["profile"]["quiet"]
+                      or game.get("config", {}).get("kind") == "music")
     if any(i["expires"] <= now and i["cue"] not in LINKS for i in radio["queue"]):
         radio["notice"] = "An announcement expired before playback. Check the running order."
     radio["queue"] = [i for i in radio["queue"] if valid(live, i, now)

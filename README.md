@@ -4,13 +4,12 @@ Plan a party once and host it from the Home Assistant sidebar. Start with **Birt
 **Games night**, **New Year’s Eve** or a **Blank party**. Pick activities as you go.
 The timer tells you when time is up; the host decides when to move on.
 
-**0.5.0 · Music Assistant & rooms** — one live party at a time. Administrators
+**0.6.0 · Games, quizzes & scoring** — one live party at a time. Administrators
 build plans, invite hosts and optionally prepare a personalised radio show.
 Share check-in and timer decisions from the panel or the Home Assistant
 Companion App. Keep a live Music Assistant queue across activities and route
-the DJ to party speakers. Interactive games and lighting are
-[planned separately](docs/migration.md). The example activities are timers;
-choosing *Karaoke* won't start a player.
+the DJ to party speakers. Turn any timer into a scoreboard, quiz or music
+round in **Settings**. Lighting and displays are [planned separately](docs/migration.md).
 
 ## Manual installation
 
@@ -48,6 +47,72 @@ Choose **Custom activity** for something completely new: a name is enough.
   that may overlap if you start now. These are approximate wall-clock estimates,
   not enforced breaks. Set the pace in the library before editing.
 
+## Games, quizzes and scoring
+
+For a game with your own rules, choose **Settings → Game → Scoreboard** on
+an activity. Choose **Individual** or **Team**. Start the party and tap that
+activity, then add names and tap **+1**. Leave **Timer only** selected for
+a casual activity. Neither needs a question pack or Music Assistant.
+
+### Private question packs
+
+Before editing a plan, open **Private question packs** on the standby
+screen. Import a UTF-8 JSON file with a neutral name and 1–200 items. These
+are the two file shapes (replace the placeholders with your own material):
+
+```json
+{"name":"Set A","kind":"quiz","items":[{"question":"Your prompt","answer":"Your answer"}]}
+```
+
+```json
+{"name":"Set B","kind":"music","items":[{"artist":"Artist name","title":"Track name"}]}
+```
+
+Use one file per pack, up to 250 KB, 400 printable characters per field
+and 32 packs per workspace. A music pack takes your own excerpts separately:
+select **1.wav** for the first item, **2.wav** for the second and so on,
+then **Attach clips**. Select several at once or replace specific numbers.
+Use 16-bit PCM WAV, mono or stereo, 8–48 kHz, up to 30 seconds and 1.5 MB
+each (e.g. mono 22.05 kHz). Each upload is saved independently. **Check
+without spoilers** validates stored clips and reports missing numbers.
+Use a separate importer if you're playing along: the original file and its
+upload contain the answers. Other panels only receive pack summaries.
+
+Packs are shared by reference across plans. Changes to attached clips
+apply to all linked plans. Finish the party before changing packs. Detach
+a pack from all plans before removing it. Keep your own originals: there's
+no download of the answer bank from the panel. Backups may include packs.
+
+### Run a round
+
+1. Under **Settings → Game**, choose **Quiz** or **Music round**, then
+   the pack, normal and short round counts, questions per round, answer
+   seconds and optional writing seconds. Normal pace must fit the pack.
+   Short pace reduces the round count. At activity start, unused items
+   come first in file order; previously used items can recur if needed.
+2. Tap **First question** when ready. **Pause** freezes the question clock,
+   including writing time; the activity timer and scheduled moments keep
+   running. **Repeat question** resets the question clock. **Pens down**
+   never reveals or advances automatically. **Skip question** moves on
+   without showing that answer. Only **Reveal answers** releases the
+   current answer to hosts. A restart restores progress without replaying audio.
+3. Music rounds request a pause of party music and silence the DJ. Use
+   **Play / replay here** on the host device or **Play / replay in rooms**
+   with [Music Assistant](#optional-music-assistant). The latter needs the
+   same announcement settings and internal URL as DJ playback. Clip audio
+   is rebuilt without file tags and sent outside the queue. Buffered room
+   audio may finish after a skip. If unavailable, play locally or skip.
+4. **No scoring** hides the board. Otherwise add players or teams as they
+   arrive, up to 64. After revealing, tap once per correct answer. Music
+   awards artist and title independently (0–10 each, zero disables a part).
+   **Undo point** reverses the most recent award, up to 200 awards.
+5. Choose **See results** after the last answer. Finish with joint winners
+   or choose **Tiebreak** to lock earlier points and restrict scoring to
+   the leaders. Use a spare unseen question or ask your own and tap **+1**
+   if the pack is exhausted. **Finish** saves that activity's scores in
+   **Results tonight**. Replaying starts a fresh board; finishing again
+   replaces that result. **End party** clears results and question history.
+
 ## Guests and co-hosts
 
 **Guests are optional.** In the editor, expand **Guests**, paste names (one
@@ -84,7 +149,8 @@ Open **Co-hosts & notifications** as an administrator. Invite only trusted
 adults with active Home Assistant accounts. Invitations apply across this
 workspace's live parties until removed. The sidebar entry is visible to
 other users, but only hosts can read party data. Non-admin hosts see the
-current activity, timer, attendance, queued welcomes and open decisions.
+current activity, timer, live questions, revealed answers, scores, attendance,
+queued welcomes and open decisions.
 They can manage attendance and answer decisions, not edit plans or hosts.
 An administrator remains an administrator.
 
@@ -317,5 +383,6 @@ phone registrations, notification services, MA players and a mock HTTP server.
 Open [`tests/panel.html`](tests/panel.html) locally in Chromium. The fixture
 uses a simulated connection and reports `PASS: 320px and 1000px` after exercising
 the catalogue, editor, guest groups, co-host controls, preview, live edits, undo and
-incoming updates, private auditions, paused batches and simulated live
-playback. No frontend build is required.
+incoming updates, private auditions, paused batches, simulated live playback,
+pack readiness, game setup, writing time, reveal and score correction.
+No frontend build is required.

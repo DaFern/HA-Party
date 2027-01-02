@@ -72,6 +72,13 @@ async function run(width) {
       },
     },
     async callWS({type, command}) {
+      if (type === "ha_party/library") {
+        check(command.revision === state.revision, "library revision");
+        if (command.op === "check") return { missing:[2], count:4 };
+        check(command.op === "excerpt" && command.question === "secret-slot" &&
+          command.activity === "game0" && command.session === "run1", "bound clip");
+        return clip;
+      }
       if (type === "ha_party/music") {
         music = command;
         return command.op === "share" ? { qr: "data:image/png;base64,", link: "https://example.invalid/" } : {};
@@ -161,6 +168,25 @@ async function run(width) {
           due: state.now + 600, warned: false, over: false,
         };
         state.live.status[game.id] = "playing";
+      } else if (command.op === "game") {
+        check(command.session === "run1" && command.activity === "game0", "bound game");
+        const g = state.live.game;
+        switch (command.action) {
+          case "add": g.scores[command.name] = 0; break;
+          case "next": Object.assign(g, {phase:"asking", round:1, number:1, count:2, due:state.now + 20,
+            question:"secret-slot", prompt:"Listen <b>carefully</b>", audio:true, writing:10}); break;
+          case "pause": Object.assign(g, {phase:"paused", left:-2}); break;
+          case "resume": g.phase = "asking"; delete g.left; break;
+          case "reveal": Object.assign(g, {phase:"revealed", answer:"Fiction <b>only</b>", points:{artist:2,title:1}}); break;
+          case "award":
+            check(command.part === "artist" && command.name === "Next weekend", "score identity");
+            g.awards[command.name] = [command.part];
+            g.scores[command.name] += 2;
+            g.undo = true;
+            break;
+          case "undo": g.awards = {}; g.scores["Next weekend"] = 0; g.undo = false; break;
+          default: throw Error("Unexpected game operation");
+        }
       } else if (command.op === "edit_tonight") {
         check(command.session === state.live.session && !command.moments, "scoped live edit");
         const live = state.live;
@@ -402,6 +428,51 @@ async function run(width) {
   check(get("dialog[open] img") && !get("dialog").textContent.includes("Band"), "guest-only QR");
   await click("end");
   check(!get("dialog[open]"), "dismiss QR at end");
+  state.packs = { music1:{kind:"music", name:"Set <b>one</b>", count:4, clips:3} };
+  state.revision++;
+  push();
+  get("#packs").open = true;
+  await click("game_check");
+  check(get("#packs").textContent.includes("unreadable clips: 2") && !get("#packs b"), "pack readiness");
+  await click("edit");
+  await click("settings", '[data-index="0"]');
+  input(`${row(0)} [data-game=kind]`, "music");
+  input(`${row(0)} [data-game=questions]`, "2");
+  input(`${row(0)} [data-game=rounds]`, "2");
+  input(`${row(0)} [data-game=scoring]`, "team");
+  input(`${row(0)} [data-game=artist]`, "2");
+  check(get("[data-capacity]").textContent.includes("4 needed") && !get(`${row(0)} [name=sound]`), "round settings");
+  await click("copy", '[data-index="0"]');
+  input(`${row(1)} [data-game=artist]`, "4");
+  check(get(`${row(0)} [data-game=artist]`).value === "2", "independent duplicate");
+  await click("save");
+  check(last.activities[0].game.bank === "music1" && last.activities[1].game.artist === 4, "save games");
+  await click("start");
+  await click("play", '[data-index="0"]');
+  state.live.game = {kind:"music", scoring:"team", phase:"ready", rounds:1, awards:{}, scores:{},
+    winners:[], finalists:[], points:{}};
+  state.revision++;
+  push();
+  await click("game_add");
+  await click("game_next");
+  check(get(".game-clock").textContent.includes("Answer") && !get(".game-answer") && !get("#round b"), "hidden answer");
+  await click("game_browser");
+  check(plays.length === 6 && !panel.state.clip, "explicit local clip");
+  await click("game_pause");
+  check(plays[5].paused && get(".game-clock").textContent.includes("Writing time · 8s"), "pause writing");
+  await click("game_resume");
+  state.admin = false;
+  push();
+  check(get("#round").textContent.includes("Listen") && !get("[data-action=game_reveal]"), "restricted live question");
+  state.admin = true;
+  push();
+  await click("game_reveal");
+  check(!get(".game-answer b") && get(".game-answer").textContent.includes("Fiction"), "escaped answer");
+  await click("game_award", '[data-choice="artist"]');
+  check(get(".scores strong").textContent === "2" && get("[data-action=game_award]").disabled, "one award");
+  await click("game_undo");
+  check(get(".scores strong").textContent === "0" && !get("[data-action=game_award]").disabled, "undo point");
+  await click("end");
 }
 const result = document.querySelector("#result");
 run(320).then(() => run(1000)).then(() => {

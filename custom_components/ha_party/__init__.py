@@ -26,7 +26,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import audio, music, radio, studio
+from . import audio, games, library, music, radio, studio
 from .const import DOMAIN, PANEL, TITLE
 from .director import (
     GUEST_OPS,
@@ -57,6 +57,7 @@ class Host:
         self.store = store
         self.state = state
         self.lock = asyncio.Lock()
+        self.excerpt_lock = asyncio.Lock()
         self.recordings = studio.Recordings(hass, entry_id)
         self.oneoff = None
         self.cancel = None
@@ -81,6 +82,7 @@ class Host:
                   "plans": {}, "live": None, "admin": user.is_admin}
         if user.is_admin:
             result["plans"] = self.state["plans"]
+            result["packs"] = library.catalogue(self.state)
             result["hosts"] = {
                 uid: {"mode": host["mode"], "target": host["target"]}
                 for uid, host in self.state.get("hosts", {}).items()
@@ -97,6 +99,7 @@ class Host:
             "prompts": [{**p, "choices": choices(p)} for p in live["prompts"].values()],
             "queued": live["queued"], "undo_guest": bool(live.get("undo_guest")),
             "hint": pace_hint(self.state, stamp),
+            "game": games.view(self.state), "results": list(live.get("results", {}).values()),
         }
         if user.is_admin:
             view.update({k: live[k] for k in ("plan", "activities", "status", "pace", "moments")})
@@ -186,6 +189,8 @@ class Host:
         self.phones.changed(previous)
         if previous.get("studios") != candidate.get("studios"):
             await self.recordings.remove(studio.assets(previous) - studio.assets(candidate))
+        if previous.get("banks") != candidate.get("banks"):
+            await self.recordings.remove(library.assets(previous) - library.assets(candidate))
 
     async def apply(self, command: dict | None, *, user=None, phone=None):
         if command and command.get("op") == "test_host":
@@ -386,13 +391,38 @@ async def handle_music(hass, connection, msg):
         connection.send_result(msg["id"], result)
 
 
+@websocket_api.websocket_command({
+    "type": f"{DOMAIN}/library",
+    probatio.Required("command"): dict,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_library(hass, connection, msg):
+    host = hass.data.get(DOMAIN)
+    if not host:
+        connection.send_error(msg["id"], "unavailable", "HA Party is offline.")
+        return
+    cmd = msg["command"]
+    handler = library.excerpt if cmd.get("op") == "excerpt" else library.manage
+    try:
+        result = await handler(host, connection.user, cmd)
+    except PermissionError:
+        connection.send_error(msg["id"], "unauthorized", "Administrator access required.")
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+    except OSError:
+        connection.send_error(msg["id"], "save_failed", "Unable to verify the pack or recording.")
+    else:
+        connection.send_result(msg["id"], result)
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register static panel code and authenticated APIs once per Core process."""
     await hass.http.async_register_static_paths([
         StaticPathConfig(MODULE, str(Path(__file__).with_name("panel.js")), False)
     ])
     hass.http.register_view(audio.AudioView())
-    for handler in (subscribe, handle_command, host_directory, handle_studio, handle_music):
+    for handler in (subscribe, handle_command, host_directory, handle_studio, handle_music, handle_library):
         websocket_api.async_register_command(hass, handler)
     return True
 
@@ -432,5 +462,5 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove the workspace only when the user deletes its config entry."""
     store = _store(hass, entry)
     state = await store.async_load()
-    await studio.Recordings(hass, entry.entry_id).remove(studio.assets(state or {}))
+    await studio.Recordings(hass, entry.entry_id).remove(studio.assets(state or {}) | library.assets(state or {}))
     await store.async_remove()

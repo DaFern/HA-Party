@@ -3,7 +3,7 @@
 import asyncio
 import importlib.util
 import unittest
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from copy import deepcopy
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as Object
@@ -370,6 +370,84 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             await self.command("finish")
             with self.assertRaises(party.Conflict):
                 await self.music.activity_clip(session, self.a, clip)
+
+    async def test_anonymous_round_replay_scoring_and_unavailable_clip(self):
+        stores = {}
+        self.enterContext(patch.object(studio.Recordings, "store",
+            side_effect=lambda k: stores.setdefault(k, test_component.MemoryStore())))
+
+        async def manage(op, **kwargs):
+            return await party.library.manage(self.host, self.admin,
+                dict(op=op, revision=self.host.state["revision"], **kwargs))
+
+        async def play(output, **kwargs):
+            return await party.library.excerpt(self.host, self.admin, {
+                "revision": self.host.state["revision"], "output": output, **context, **kwargs,
+            })
+
+        source = ('{"name":"Round","kind":"music","items":['
+                  '{"artist":"Opaque artist","title":"Opaque title"},'
+                  '{"artist":"Unplayed","title":"Private"}]}')
+        bank = (await manage("import", source=source))["bank"]
+        with self.assertRaises(ValueError):
+            await manage("upload", bank=bank, number=1, data=b64encode(b"ID3bad").decode())
+        raw = audio.chime()[0]
+        tagged = raw + b"Opaque title"
+        await manage("upload", bank=bank, number=1, data=b64encode(tagged).decode())
+        self.assertEqual((await manage("check", bank=bank))["missing"], [2])
+        await self.prepare()
+        plan = deepcopy(self.host.state["plans"][self.plan])
+        plan["activities"][0].update(sound="keep", game={
+            "kind": "music", "bank": bank, "questions": 2, "scoring": "individual",
+            "artist": 2, "title": 3,
+        })
+        await self.command("save", id=self.plan, **plan)
+        await self.command("start", id=self.plan)
+        await self.command("play", activity_id=self.a)
+        context = {"session": self.host.state["live"]["session"], "activity": self.a}
+        await self.command("game", action="next", **context)
+        view = self.host.snapshot(self.admin)
+        question = view["live"]["game"]["question"]
+        self.assertNotIn("Opaque", str(view))
+        self.assertNotIn(next(iter(stores)), str(view))
+        self.assertEqual(self.ma.q.state, "paused")
+        with self.assertRaises(party.Conflict):
+            await play("browser", question="next")
+        here = await play("browser", question=question)
+        self.assertEqual(b64decode(here["data"]), raw)
+        self.ma.requests.append("guest")
+        with patch.object(audio.Fetch, "send", autospec=True) as send:
+            for _ in range(2):
+                await play("rooms", question=question)
+                job, client, target = send.call_args.args
+                self.assertEqual((job.raw, client, target), (raw, self.ma, "band"))
+                self.assertNotIn("Opaque", job.url)
+            self.assertEqual(send.await_count, 2)
+        self.assertEqual(self.levels, [10, 20, 30, 40])
+        await self.command("game", action="reveal", **context)
+        self.assertEqual(self.host.snapshot(self.admin)["live"]["game"]["answer"], "Opaque artist · Opaque title")
+        await self.command("game", action="add", name="A", **context)
+        for part in ("artist", "title"):
+            await self.command("game", action="award", name="A", part=part, **context)
+        self.assertEqual(self.host.snapshot(self.admin)["live"]["game"]["scores"], {"A": 5})
+        await self.command("game", action="undo", **context)
+        await self.command("game", action="next", **context)
+        game = self.host.snapshot(self.admin)["live"]["game"]
+        self.assertEqual(game["scores"], {"A": 2})
+        self.assertFalse(game["audio"])
+        with self.assertRaises(party.Conflict):
+            await play("rooms", question=question)
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            await play("browser", question=game["question"])
+        await self.command("game", action="skip", **context)
+        await self.command("finish")
+        self.assertEqual(self.ma.q.state, "playing")
+        self.assertEqual(self.ma.q.elapsed_time, 37)
+        self.assertEqual(self.ma.requests, ["first", "guest"])
+        await self.command("end")
+        await self.command("delete", id=self.plan)
+        await manage("remove", bank=bank)
+        self.assertIsNone(next(iter(stores.values())).state)
 
     async def test_room_dj_only_after_boundary_and_no_browser_race(self):
         await self.prepare(speakers=True)

@@ -144,6 +144,12 @@ const css = `
   .picker button { width:100%; margin-top:7px; text-align:left; }
   .picker small { display:block; font-weight:400; }
   .estimate { padding-top:8px; }
+  .game-clock { font-variant-numeric:tabular-nums; font-weight:650; margin:10px 0; }
+  .game-answer { border-left:4px solid var(--accent); padding-left:12px; }
+  .scores .list { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+  .scores .list span { flex:1 1 100px; }
+  .game-options { margin-top:12px; }
+  .game-options label,.packs label { margin-top:8px; }
   .editRow input { scroll-margin:100px; }
   .defaults { margin:12px 0 0; padding:10px; }
   .defaults summary { font-size:14px; }
@@ -167,9 +173,14 @@ class PartyPanel extends HTMLElement {
     this.body = this.shadowRoot.querySelector("#body");
     this.dj = new DJ(this);
     this.music = new MusicPanel(this);
+    this.games = new GamePanel(this);
     this.menu = this.shadowRoot.querySelector("ha-menu-button");
     this.body.addEventListener("click", event => {
       const target = event.target.closest("button[data-action]");
+      if (target?.dataset.action.startsWith("game_")) {
+        if (!this.busy) this.games.action(target.dataset);
+        return;
+      }
       if (target?.dataset.action.startsWith("music_")) {
         if (!this.busy) this.music.action(target.dataset);
         return;
@@ -265,6 +276,7 @@ class PartyPanel extends HTMLElement {
   }
   resetPrivate() {
     this.music.reset();
+    this.games.reset();
     this.draft = this.tonight = this.directory = this.editing = null;
     this.history = [];
     this.names = this.group = "";
@@ -299,6 +311,7 @@ class PartyPanel extends HTMLElement {
       this.music.reset();
     }
     this.state = state;
+    this.games.receive(state);
     if (state) this.offset = state.now - Date.now() / 1000;
     this.dj.receive(before, state);
     if (state?.admin && before?.music && state.live?.music &&
@@ -386,7 +399,7 @@ class PartyPanel extends HTMLElement {
     const rows = this.draft.activities;
     this.remember();
     const { minutes, short, priority } = this.draft.defaults;
-    const row = source ? { ...source, name: uniqueName(source.name, rows) } :
+    const row = source ? { ...structuredClone(source), name: uniqueName(source.name, rows) } :
       activity("", minutes, short, priority);
     delete row.id;
     rows.splice(at, 0, row);
@@ -574,6 +587,7 @@ class PartyPanel extends HTMLElement {
     this.render();
   }
   updateDraft(field) {
+    if (field.dataset.game) return this.games.edit(field);
     if (field.dataset.music) return this.music.edit(field);
     if (field.dataset.level || field.dataset.joinLevel) {
       if (field.dataset.joinLevel) this.music.joinLevels[field.dataset.joinLevel] = Number(field.value);
@@ -633,6 +647,7 @@ class PartyPanel extends HTMLElement {
       } else this.error("Already handled or expired.");
     }
     this.body.querySelectorAll(".lengths").forEach(row => this.validateDurations(row));
+    this.games.capacity();
     this.body.querySelector("form")?.addEventListener("submit", e => {
       e.preventDefault();
       this.clickAction({ action: "save" });
@@ -658,7 +673,8 @@ class PartyPanel extends HTMLElement {
           ${button("edit", "Edit", "", param)}${button("duplicate", "Duplicate", "", param)}
           ${button("dj_open", `${icon("microphone")} DJ studio`, "", param)}
           ${button("delete", "Delete", "plain danger", param)}</div></section>`;
-      }).join("") || '<p class="hint space">Save a party above to host it as often as you like.</p>'}`;
+      }).join("") || '<p class="hint space">Save a party above to host it as often as you like.</p>'}
+      ${this.games.library()}`;
   }
   hostSettings() {
     if (!this.directory) return button("hosts", "Co-hosts & notifications", "plain space");
@@ -824,7 +840,8 @@ class PartyPanel extends HTMLElement {
           ${locked ? '<p class="hint">Playing · Finish before changing or removing this activity.</p>' :
             `<p class="hint info" ${this.openRow === i ? "hidden" : ""}>${item.minutes || "–"} / ${item.short || "–"} min · ${item.priority === "must" ? "Must play" : "Optional"}</p>
             <div class="options" ${this.openRow === i ? "" : "hidden"}>${this.lengths(item)}
-            ${edit.music?.mode !== "off" ? `<label class="space">Sound<select name="sound">
+            ${this.games.settings(item)}
+            ${edit.music?.mode !== "off" && item.game?.kind !== "music" ? `<label class="space">Sound<select name="sound">
               ${this.music.options({keep:"Keep music",speak:"Speak over music",pause:"Pause for activity"}, item.sound || "keep")}
             </select></label>` : ""}
             ${button("reset", "Use party defaults", "plain", attr)}</div>`}` :
@@ -859,7 +876,7 @@ class PartyPanel extends HTMLElement {
         <h1>${escapeText(live.current?.name || "Socialising")}</h1>
         ${live.current ? '<div class="timer"></div>' : ""}</section>
         ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
-        ${this.decisions(live)}${this.roster(live)}`;
+        ${this.games.live(live)}${this.decisions(live)}${this.roster(live)}`;
     }
     const plan = previewPlan || this.state.plans[live.plan];
     if (!live.activities) return "<p>Preparing the line-up…</p>";
@@ -883,6 +900,7 @@ class PartyPanel extends HTMLElement {
       </section>
       ${live.hint ? `<p class="warning">${escapeText(live.hint)}</p>` : ""}
       ${this.decisions(live)}
+      ${previewPlan ? "" : this.games.live(live)}
       ${live.music && !previewPlan ? this.music.live(live.music) : ""}
       ${live.radio ? this.dj.controls(live) : ""}
       ${last ? `<section class="warning" role="status">Latest moment · ${last.time} · ${escapeText(last.name)}</section>` : ""}
@@ -908,6 +926,7 @@ class PartyPanel extends HTMLElement {
       ${previewPlan ? "" : button("end", "End party", "danger")}`;
   }
   updateTime() {
+    this.games.clock();
     const timer = this.body.querySelector(".timer");
     if (!timer || !this.state?.live?.current) return;
     const due = this.state.live.current.due;
@@ -1477,6 +1496,244 @@ class MusicPanel {
         this.pending = false;
         if (draft && p.draft === draft) p.render();
         else this.refresh();
+      }
+    }
+  }
+}
+
+class GamePanel {
+  constructor(panel) {
+    this.panel = panel;
+    this.reset();
+  }
+  reset() {
+    this.stop();
+    this.epoch = Symbol();
+    this.feedback = "";
+    this.pending = false;
+  }
+  receive(state) {
+    const game = state?.live?.game;
+    if (game?.phase !== "asking" || this.question !== game.question) this.stop();
+    if (state?.live) this.feedback = "";
+  }
+  library() {
+    return `<details class="packs space" id="packs"><summary>Private question packs</summary>
+      <p class="hint space">Import once, then choose a pack in Activity settings. Use a neutral pack name. Only the person importing needs the source file.</p>
+      <p class="hint space">JSON: name, kind (quiz or music) and an items array. Each item needs question and answer, or artist and title for music.</p>
+      <label>Quiz or music pack (.json)<input id="pack-file" type="file" accept=".json"></label>
+      ${button("game_import", "Import pack", "space")}
+      <p role="status" class="space">${escapeText(this.feedback)}</p>
+      ${Object.entries(this.panel.state.packs || {}).map(([id, pack]) => {
+        const attr = `data-id="${id}"`;
+        return `<div class="list"><h3>${escapeText(pack.name)}</h3>
+          <p>${pack.count} ${pack.kind === "music" ? `tracks · ${pack.clips} attached` : "questions"}</p>
+          ${pack.kind === "music" ? `<label>Numbered clips · 1.wav, 2.wav, …
+            <input type="file" accept=".wav" multiple id="files-${id}"></label>
+            <p class="hint">16-bit PCM · 30 seconds and 1.5 MB max each. Matching numbers replace existing clips.</p>
+            ${button("game_upload", "Attach clips", "space", attr)}` : ""}
+          <div class="row space">${button("game_check", "Check without spoilers", "", attr)}
+            ${button("game_remove", "Remove pack", "plain danger", attr)}</div></div>`;
+      }).join("")}</details>`;
+  }
+  settings(row) {
+    const g = row.game;
+    const select = (key, label, values, current) => `<label>${label}
+      <select data-game="${key}" required>${this.panel.music.options(values, current)}</select></label>`;
+    const number = (key, label, min, max) => `<label>${label}
+      <input data-game="${key}" type="number" required min="${min}" max="${max}" value="${g[key] ?? ""}"></label>`;
+    const kind = select("kind", "Game", {timer:"Timer only", board:"Scoreboard", quiz:"Quiz", music:"Music round"}, g?.kind || "timer");
+    if (!g) return kind;
+    const packs = Object.entries(this.panel.state.packs || {}).filter(([,v]) => v.kind === g.kind);
+    const modes = g.kind === "board" ? {} : {none:"No scoring"};
+    const scoring = select("scoring", "Scoring", {...modes, individual:"Individual", team:"Team"}, g.scoring);
+    if (g.kind === "board") return kind + scoring;
+    return `<div class="game-options">${kind}${select("bank","Private pack",
+      {"":"Choose a pack", ...Object.fromEntries(packs.map(([id, v]) => [id, `${v.name} · ${v.count}`]))}, g.bank)}
+      ${packs.length ? "" : '<p class="hint">Import a pack under Private question packs on the standby screen first.</p>'}
+      <div class="grid">${number("rounds","Rounds",1,20)}${number("short","Short rounds",1,20)}
+        ${number("questions","Per round",1,50)}${number("seconds","Answer (sec)",5,300)}
+        ${number("writing","Writing (sec)",0,120)}</div>
+      <p class="hint space" data-capacity></p>${scoring}
+      ${g.kind === "music" ? `<p class="hint space">Pauses party music and keeps the DJ quiet. Play each clip on this device or party speakers.</p>
+        ${g.scoring === "none" ? "" : `<div class="grid">${number("artist","Artist points",0,10)}${number("title","Title points",0,10)}</div>`}` : ""}
+      </div>`;
+  }
+  capacity() {
+    const p = this.panel;
+    for (const hint of p.body.querySelectorAll("[data-capacity]")) {
+      const g = p.draft.activities[hint.closest(".editRow").dataset.index].game;
+      const pack = p.state.packs?.[g.bank];
+      hint.textContent = `${g.questions * g.rounds || 0} needed · ${pack?.count || 0} available` +
+        (pack?.kind === "music" ? ` · ${pack.clips} clips attached` : "");
+      hint.closest(".game-options").querySelector('[data-game="short"]').max = g.rounds || 20;
+    }
+  }
+  edit(field) {
+    const p = this.panel, row = p.draft.activities[field.closest(".editRow").dataset.index];
+    const key = field.dataset.game, value = field.value;
+    if (p.editing !== field) p.remember();
+    p.editing = field;
+    if (key === "kind") {
+      if (value === "timer") delete row.game;
+      else if (value === "board") row.game = {kind:value, scoring:"team"};
+      else {
+        const [bank, pack] = Object.entries(p.state.packs || {}).find(([,v]) => v.kind === value) || [];
+        row.game = {kind:value, bank:bank || "", scoring:"none", rounds:1, short:1,
+          questions:Math.min(5, pack?.count || 5), seconds:30, writing:10};
+      }
+    } else {
+      row.game[key] = field.type === "number" ? field.valueAsNumber : value;
+      if (row.game.kind === "music" && key === "scoring") {
+        row.game.artist ??= 1;
+        row.game.title ??= 1;
+      }
+    }
+    if (field.type === "number") this.capacity();
+    else p.render();
+  }
+  clock() {
+    const p = this.panel, el = p.body.querySelector(".game-clock"), g = p.state?.live?.game;
+    if (!el || !g) return;
+    const left = g.left ?? (g.due - Math.floor(Date.now()/1000 + p.offset));
+    el.textContent = (g.phase === "paused" ? "Paused · " : "") + (left > 0 ? `Answer · ${left}s` :
+      left + g.writing > 0 ? `Writing time · ${left + g.writing}s` : "Pens down");
+  }
+  live(live) {
+    const g = live.game, admin = this.panel.state.admin;
+    const b = (action, label, attrs = "", style = "") => admin ? button(`game_${action}`, label, style, attrs) : "";
+    const winners = names => names.length ? `<h3>${names.length > 1 ? "Joint winners" : "Winner"} · ${names.map(escapeText).join(" &amp; ")}</h3>` : "";
+    const results = live.results?.length ? `<details id="results"><summary>Results tonight</summary>
+      ${live.results.map(r => `<div class="list"><p>${escapeText(r.name)}</p>${winners(r.winners)}
+        <p>${Object.entries(r.scores).map(([name,n]) => `${escapeText(name)}: ${n}`).join(" · ")}</p></div>`).join("")}</details>` : "";
+    if (!g) return results;
+    const tie = g.finalists.length > 0;
+    const end = ["final","board"].includes(g.phase);
+    let prompt = "";
+    if (g.phase === "ready") {
+      prompt = `<h2>${g.rounds} round${g.rounds === 1 ? "" : "s"} ready</h2>
+        ${b("next","First question","","primary space")}`;
+    } else if (g.question) {
+      const revealed = g.phase === "revealed", paused = g.phase === "paused";
+      prompt = `<div class="eyebrow">${tie ? "Tiebreak" : `Round ${g.round}/${g.rounds} · Question ${g.number}/${g.count}`}</div>
+        <h3 class="space">${escapeText(g.prompt)}</h3>
+        ${revealed ? `<p class="game-answer space">${escapeText(g.answer)}</p>
+          ${b("next",g.last ? "See results" : g.number === g.count ? "Next round" : "Next question","","primary space")}` :
+        `<p class="game-clock"></p><div class="row">
+          ${g.kind !== "music" || paused ? "" : g.audio ?
+            b("browser","Play / replay here") + (live.music ? b("rooms","Play / replay in rooms") : "") :
+            '<p class="warning">Clip missing · skip this question</p>'}
+          ${b(paused ? "resume" : "pause",paused ? "Resume" : "Pause")}${b("repeat","Repeat question")}
+          ${b("skip","Skip question")}${b("reveal","Reveal answers","","primary")}</div>`}`;
+    } else if (g.phase === "final") {
+      prompt = `<h2>Round complete</h2>${admin && Object.keys(g.points).length ?
+        '<p class="hint">You can still adjust the last question’s points.</p>' : ""}`;
+    }
+    const names = Object.keys(g.scores);
+    const board = g.scoring === "none" ? "" : `<div class="scores space">
+      ${end && g.phase !== "board" ? winners(g.winners) : ""}
+      ${g.phase === "board" && g.winners.length ? `<h3>Leading · ${g.winners.map(escapeText).join(" &amp; ")}</h3>` : ""}
+      ${tie ? `<p>Tiebreak · ${g.finalists.map(escapeText).join(" / ")}${g.phase === "board" ? " · Ask your own question" : ""}</p>` : ""}
+      ${names.map((name,i) => `<div class="list"><span>${escapeText(name)}</span><strong>${g.scores[name]}</strong>
+        ${tie && !g.finalists.includes(name) ? "" : Object.entries(g.points).map(([part,n]) =>
+          b("award",`${part === "point" || part === "correct" ? "" : part === "title" ? "Title " : "Artist "}+${n}`,
+            `data-index="${i}" data-choice="${part}" ${Object.hasOwn(g.awards,name) && g.awards[name].includes(part) ? "disabled" : ""}`)).join("")}
+        </div>`).join("")}
+      <div class="row space">${tie ? "" : b("add",g.scoring === "team" ? "+ Team" : "+ Player")}
+      ${g.undo ? b("undo","Undo point") : ""}
+      ${end && g.winners.length > 1 && !(tie && g.phase === "board") ? b("tie","Tiebreak") : ""}</div></div>`;
+    return `<section id="round">${prompt}${board}</section>${results}`;
+  }
+  stop() {
+    if (this.player) {
+      this.player.onended = this.player.onerror = null;
+      this.player.pause();
+      URL.revokeObjectURL(this.player.src);
+    }
+    this.player = this.question = null;
+  }
+  async action({action, id, index, choice}) {
+    const p = this.panel, live = p.state.live, g = live?.game, op = action.slice(5);
+    const epoch = this.epoch;
+    if (!p.state.admin) return;
+    const context = {session:live?.session, activity:live?.current?.id};
+    if (live && !["browser","rooms"].includes(op)) {
+      const cmd = {op:"game", ...context, action:op};
+      if (op === "add") {
+        cmd.name = prompt(g.scoring === "team" ? "Team name" : "Player name");
+        if (!cmd.name?.trim()) return;
+      }
+      if (op === "award") Object.assign(cmd, {name:Object.keys(g.scores)[index], part:choice});
+      if (op === "tie" && !confirm("Start a tiebreak for the leaders? This locks earlier points.")) return;
+      if (op === "repeat") this.stop();
+      return p.send(cmd);
+    }
+    if (this.pending) return p.error("Wait for the current clip or pack operation.");
+    let revision = p.state.revision;
+    const call = async command => {
+      if (epoch !== this.epoch || !p.state?.admin) throw Error("Connection changed.");
+      const result = await p.ha.callWS({type:"ha_party/library", command:{...command, revision}});
+      if (epoch !== this.epoch || !p.state?.admin) throw Error("Connection changed.");
+      revision = result.revision ?? revision;
+      return result;
+    };
+    this.pending = true;
+    p.error("");
+    try {
+      if (live) {
+        this.stop();
+        const clip = await call({op:"excerpt", ...context, question:g.question, output:op});
+        const current = p.state.live?.game;
+        if (op === "browser" && current?.question === g.question && current.phase === "asking") {
+          const bytes = Uint8Array.from(atob(clip.data), c => c.charCodeAt(0));
+          this.question = g.question;
+          const player = this.player = new Audio(URL.createObjectURL(new Blob([bytes], {type:clip.mime})));
+          player.onended = () => this.stop();
+          player.onerror = () => { this.stop(); p.error("Check browser sound or skip this clip."); };
+          await player.play();
+        }
+        return;
+      }
+      p.busy = p.body.inert = true;
+      if (op === "import") {
+        const file = p.body.querySelector("#pack-file").files[0];
+        if (!file || file.size > 250000) throw Error("Choose a JSON pack up to 250 KB.");
+        await call({op, source:await file.text()});
+        this.feedback = "Pack imported. Choose it in Activity settings.";
+      } else if (op === "check") {
+        const {missing, count} = await call({op, bank:id});
+        this.feedback = missing.length ? `Missing or unreadable clips: ${missing.join(", ")}` : `Ready · ${count} items checked`;
+      } else if (op === "remove") {
+        if (!confirm("Delete this pack and its clips?")) return;
+        await call({op, bank:id});
+        this.feedback = "Pack removed.";
+      } else if (op === "upload") {
+        const files = [...p.body.querySelector(`#files-${id}`).files];
+        const numbers = files.map(f => Number(/^([1-9]\d*)\.wav$/i.exec(f.name)?.[1]));
+        if (!files.length || numbers.some(n => !n || n > p.state.packs[id].count) ||
+            new Set(numbers).size !== files.length || files.some(f => f.size > 1500000)) {
+          throw Error("Choose distinct numbered WAVs within this pack, up to 1.5 MB each.");
+        }
+        if (!confirm(`Attach ${files.length} clips? Matching numbers will be replaced.`)) return;
+        this.feedback = "Checking clips…";
+        for (const [i, file] of files.entries()) {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          let raw = "";
+          for (let n = 0; n < bytes.length; n += 16384) raw += String.fromCharCode(...bytes.subarray(n, n+16384));
+          await call({op, number:numbers[i], bank:id, data:btoa(raw)});
+          this.feedback = `${i+1} of ${files.length} clips saved.`;
+        }
+      }
+    } catch (err) {
+      if (epoch === this.epoch) {
+        this.stop();
+        p.error(err.message || "Check the pack or current question.");
+      }
+    } finally {
+      if (!live) p.busy = p.body.inert = false;
+      if (epoch === this.epoch) {
+        this.pending = false;
+        if (!live && p.state) p.render();
       }
     }
   }

@@ -649,14 +649,15 @@ class Music:
             self.active = None
             await asyncio.gather(*(restore(k, *v) for k, v in changed.items()))
 
-    async def activity_clip(self, session, activity, clip):
+    async def activity_clip(self, session, activity, clip, current=None):
         """Internal game adapter: a private clip, never MA queue media."""
         run = self.run
 
         def valid():
             live = self.host.state["live"]
             return (run and self.run is run and run.session == session and live
-                    and activity_sound(live) == "pause" and live["current"]["id"] == activity)
+                    and live["current"] and activity_sound(live) == "pause"
+                    and live["current"]["id"] == activity and (current is None or current()))
 
         async with self.lock:
             if not valid():

@@ -5,7 +5,7 @@ device-specific automations. HA Party starts with the reusable scheduling
 rules. It does not import an existing installation. Keep the original setup
 available until the features you rely on have been rehearsed.
 
-## Available in 0.5.0
+## Available in 0.6.0
 
 Recreate each occasion as a saved plan. Use activities for things the host
 chooses to start and moments for things that happen at a particular clock
@@ -48,16 +48,29 @@ once. Test an already paused queue, source change, restart and End during a
 round. Check both end choices with a disposable playlist. Also start a
 timer-only party with MA offline. The adapter uses Home Assistant's MA
 client and player cache; incompatible versions or missing server permissions
-can disable individual controls. The internal activity clip path is separate
-from queue playback; game controllers are still to come.
+can disable individual controls.
 
-## Proposed next stages
+## Game rehearsal
 
-1. **Games.** Add optional activity-specific controllers for scoring, ties,
-   undo, rounds, answer reveals and private user-supplied media. Keep answers
-   server-side until reveal, including for participating hosts. Keep game audio
-   separate from the guest queue. Informal games can stay as simple timers.
-2. **Room effects and special occasions.** Map optional scenes, lighting limits,
+Use [private packs](../README.md#private-question-packs) with fictional
+answers and short test tones. Use different devices to import and play.
+Check readiness with one clip missing. Start a short quiz with two hosts;
+inspect panel responses before reveal and verify no future prompts, answers
+or track titles. Pause during writing, restart in a test environment and
+resume. Award a point, reconnect, then check the score and undo it.
+
+While a question is open, edit tonight's upcoming activities, move a
+duplicate, change a duration and undo. Compare the question, scores,
+activity deadline and next scheduled moment on both panels. Try a tie,
+a tiebreak and an unscored activity. In a music round, replay a clip on
+the group, skip the missing clip and verify request continuity and room
+levels after finishing. End and reopen the plan with no scores or used
+questions. Pack imports are separate from saved plans; keep originals
+private and outside the repository.
+
+## Proposed next stage
+
+**Room effects and special occasions.** Map optional scenes, lighting limits,
    displays and input routing per installation. Make countdowns and other timed
    programmes opt-in, with a clock rehearsal and a way to cancel. A generic
    moment is not a calibrated audio cue.

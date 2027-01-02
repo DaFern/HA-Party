@@ -5,6 +5,11 @@ from datetime import datetime, time, timedelta
 from re import fullmatch
 from uuid import uuid4
 
+if __package__:
+    from . import games
+else:  # Standalone Director without Home Assistant.
+    import games
+
 MAX_PLANS = 32
 MAX_ROWS = 40
 MOMENT_GRACE = 60
@@ -70,6 +75,10 @@ def _lineup(rows: object, previous: list[dict]) -> list[dict]:
         if sound not in ("keep", "speak", "pause"):
             raise ValueError("Choose how this activity uses music.")
         settings = {"sound": sound} if sound != "keep" else {}
+        if "game" in row:
+            settings["game"] = games.settings(row["game"])
+            if settings["game"]["kind"] == "music":
+                settings["sound"] = "pause"
         activities.append({"id": key, "name": name, **_settings(row), **settings})
     return activities
 
@@ -178,7 +187,7 @@ def _plan(data: dict, previous: list[dict]) -> dict:
     }
 
 
-def _save(plans: dict, data: dict, key: str | None = None) -> None:
+def _save(plans: dict, data: dict, key: str | None = None) -> dict:
     if key is None and len(plans) >= MAX_PLANS:
         raise ValueError("You can save up to 32 parties.")
     if key and "guests" not in data:
@@ -199,6 +208,7 @@ def _save(plans: dict, data: dict, key: str | None = None) -> None:
            for k, p in plans.items()):
         raise ValueError("Choose a different party name.")
     plans[key or uuid4().hex] = plan
+    return plan
 
 
 def _upgrade(state: dict) -> None:
@@ -511,7 +521,7 @@ def _edit_tonight(live: dict, cmd: dict) -> None:
         live.update(activities=rows, status=statuses)
 
 
-def _activity(live: dict, cmd: dict, stamp: int, events: list) -> None:
+def _activity(live: dict, cmd: dict, stamp: int, events: list, banks=None) -> None:
     op, current = cmd["op"], live["current"]
     if op == "pace":
         live["pace"] = "short" if live["pace"] == "normal" else "normal"
@@ -546,6 +556,8 @@ def _activity(live: dict, cmd: dict, stamp: int, events: list) -> None:
     live.pop("undo", None)
     if current:
         status = "skipped" if op == "skip" else "done"
+        if "game" in current and status == "done":
+            games.finish(live, current)
         live["status"][current["id"]] = status
         events.append({"kind": "activity_" + status, "name": current["name"]})
         live["current"] = None
@@ -558,6 +570,8 @@ def _activity(live: dict, cmd: dict, stamp: int, events: list) -> None:
             "due": stamp + duration, "warned": duration <= WARNING, "over": False,
         }
         live["status"][key] = "playing"
+        if "game" in row:
+            games.start(live, row["game"], banks)
         events.append({"kind": "activity_started", "name": row["name"]})
 
 
@@ -591,6 +605,9 @@ def transition(state: dict, cmd: dict | None, now: datetime) -> tuple[dict, list
                 _attendance_command(live, cmd, stamp)
             elif op in ("edit_tonight", "undo_lineup"):
                 _edit_tonight(live, cmd)
+                games.validate(live["activities"], candidate.get("banks", {}))
+            elif op == "game":
+                games.command(live, cmd, stamp)
             elif op == "save_as":
                 if cmd.get("session") != live["session"]:
                     raise Conflict("That party has ended.")
@@ -601,13 +618,14 @@ def transition(state: dict, cmd: dict | None, now: datetime) -> tuple[dict, list
                     ],
                 })
             else:
-                _activity(live, cmd, stamp, events)
+                _activity(live, cmd, stamp, events, candidate.get("banks", {}))
         else:
             key = cmd.get("id")
             if key is not None and (not isinstance(key, str) or key not in plans):
                 raise ValueError("Unknown party.")
             if op == "save":
-                _save(plans, cmd, key)
+                plan = _save(plans, cmd, key)
+                games.validate(plan["activities"], candidate.get("banks", {}))
             elif op == "delete" and key:
                 del plans[key]
             elif op == "start" and key:

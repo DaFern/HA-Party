@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import json
 import unittest
 from base64 import b64encode
 from copy import deepcopy
@@ -155,6 +156,67 @@ class ComponentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results.count(None), 1)
         self.assertEqual(sum(isinstance(r, party.Conflict) for r in results), 1)
         self.assertEqual([e["kind"] for e in self.events], ["party_started"])
+
+    async def test_pack_and_reveal_over_real_websocket_handlers(self):
+        await self.prepare_hosts()
+        await self.command("end")
+        handlers = self.hass.data["websocket_api"]
+        connections = [Mock(user=self.users[uid], subscriptions={}) for uid in ("one", "two")]
+        admin, guest = connections
+        for conn in connections:
+            handlers["ha_party/subscribe"][0](self.hass, conn, {"id": 1})
+        with self.assertRaises(Unauthorized):
+            handlers["ha_party/library"][0](self.hass, guest, {"id": 2, "command": {"op": "check"}})
+
+        async def request(endpoint, op, **params):
+            name = "ha_party/" + endpoint
+            handle, schema = handlers[name]
+            admin.send_result.reset_mock()
+            handle(self.hass, admin, schema({"id": 2, "type": name, "command": {
+                "op": op, "revision": self.host.state["revision"], **params,
+            }}))
+            await self.hass.async_block_till_done()
+            admin.send_result.assert_called_once()
+            return admin.send_result.call_args.args[1]
+
+        source = json.dumps({"name": "Private", "kind": "quiz", "items": [
+            {"question": "First prompt", "answer": "Hidden1"},
+            {"question": "Future prompt", "answer": "Hidden2"},
+        ]})
+        result = await request("library", "import", source=source)
+        bank = result["bank"]
+        self.assertEqual(await request("library", "check", bank=bank), {"count": 2, "missing": []})
+        plan_id, plan = next(iter(self.host.state["plans"].items()))
+        row = dict(plan["activities"][0], game={"kind": "quiz", "bank": bank, "questions": 2})
+        await self.command("save", id=plan_id, name=plan["name"], moments=[], activities=[row])
+        with self.assertRaisesRegex(ValueError, "Detach"):
+            await party.library.manage(self.host, admin.user, {"op": "remove", "bank": bank,
+                                      "revision": self.host.state["revision"]})
+        await self.command("start", id=plan_id)
+        await self.command("play", activity_id=row["id"])
+        context = {"activity": row["id"], "session": self.host.state["live"]["session"]}
+        response = await request("command", "game", action="next", **context)
+        self.assertEqual(response["live"]["game"]["prompt"], "First prompt")
+        for conn in connections:
+            payloads = str(conn.send_event.call_args_list) + str(conn.send_result.call_args_list)
+            self.assertNotIn("Hidden", payloads)
+            self.assertNotIn("Future prompt", payloads)
+        self.assertNotIn("packs", self.host.snapshot(guest.user))
+        with self.assertRaises(PermissionError):
+            await self.host.apply({"op": "game", "action": "reveal", **context}, user=guest.user)
+        await party.async_unload_entry(self.hass, self.entry)
+        await party.async_setup_entry(self.hass, self.entry)
+        self.host = self.hass.data["ha_party"]
+        self.assertEqual(self.host.snapshot(guest.user)["live"]["game"], response["live"]["game"])
+        await request("command", "game", action="reveal", **context)
+        await self.advance(901)
+        for conn in connections:
+            payload = conn.send_event.call_args.args[1]
+            self.assertEqual(payload["live"]["game"]["answer"], "Hidden1")
+            self.assertNotIn("Hidden2", str(payload))
+            conn.subscriptions[1]()
+        self.assertNotIn("Hidden", str(self.events) + str(self.sent))
+        self.assertTrue(self.sent)
 
     async def prepare_hosts(self):
         self.users = {uid: SimpleNamespace(id=uid, name=uid, is_active=True, is_admin=uid == "one",
